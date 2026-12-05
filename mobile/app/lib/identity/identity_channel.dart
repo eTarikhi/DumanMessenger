@@ -179,6 +179,23 @@ class G2dIdentityChannel {
   Future<void> deleteBindings() =>
       _guard(() => _channel.invokeMethod<void>('deleteBindings'));
 
+  /// Reads the stored peer records payload, or `null` when no peers are stored.
+  ///
+  /// Peers live in their own encrypted slot (`peers`, alias `g2d.peers.v1`). There is
+  /// deliberately no `deletePeers` to pair with this: nothing in this app erases a peer
+  /// pin, so no method exists that could do it by accident.
+  Future<String?> loadPeers() =>
+      _guard(() => _channel.invokeMethod<String>('loadPeers'));
+
+  /// Commits the peer records payload. Encrypted and durably written before this
+  /// returns, or it throws.
+  Future<void> savePeers(String payload) => _guard(
+        () => _channel.invokeMethod<void>(
+          'savePeers',
+          <String, Object?>{'payload': payload},
+        ),
+      );
+
   Future<T> _guard<T>(Future<T> Function() action) async {
     try {
       return await action();

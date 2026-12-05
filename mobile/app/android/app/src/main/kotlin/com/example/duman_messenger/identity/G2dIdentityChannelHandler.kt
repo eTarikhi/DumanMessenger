@@ -23,6 +23,8 @@ import io.flutter.plugin.common.MethodChannel
  * | `loadMessages` | — | decrypted message JSON, or null |
  * | `saveMessages` | `{payload: String}` | null |
  * | `deleteMessages` | — | null |
+ * | `loadPeers` | — | decrypted peer records JSON, or null |
+ * | `savePeers` | `{payload: String}` | null |
  *
  * The three key-material methods use a **second** storage slot: its own directory
  * and its own non-exportable Keystore alias. Private identity keys live there, so
@@ -48,6 +50,7 @@ internal class G2dIdentityChannelHandler(
     private val conversationStorage: G2dIdentityStorage? = null,
     private val messageStorage: G2dIdentityStorage? = null,
     private val bindingStorage: G2dIdentityStorage? = null,
+    private val peerStorage: G2dIdentityStorage? = null,
 ) : MethodChannel.MethodCallHandler {
 
     companion object {
@@ -72,6 +75,8 @@ internal class G2dIdentityChannelHandler(
             "loadBindings" -> handleBindingLoad(result)
             "saveBindings" -> handleBindingSave(call, result)
             "deleteBindings" -> handleBindingDelete(result)
+            "loadPeers" -> handlePeerLoad(result)
+            "savePeers" -> handlePeerSave(call, result)
             else -> result.notImplemented()
         }
     }
@@ -341,6 +346,54 @@ internal class G2dIdentityChannelHandler(
         }
         try {
             slot.deleteRecord()
+            result.success(null)
+        } catch (error: Exception) {
+            fail(result, error)
+        }
+    }
+
+    /**
+     * Peer records live in a sixth slot: directory `peers`, Keystore alias
+     * `g2d.peers.v1`, the same envelope as the other five.
+     *
+     * The payload is a list of imported peers — pinned public bindings and the trust
+     * decision a person gave each of them. No private key is in it, and nothing here
+     * parses or logs it; this side only encrypts, commits and returns the string.
+     *
+     * **There is deliberately no `deletePeers`.** A pin records what a key was when it
+     * was accepted, so erasing it is not a repair. A damaged peer slot fails closed and
+     * stays damaged until a person acts on it with the information a reset would destroy.
+     */
+    private fun handlePeerLoad(result: MethodChannel.Result) {
+        val slot = peerStorage
+        if (slot == null) {
+            slotNotConfigured(result)
+            return
+        }
+        try {
+            result.success(slot.loadRecord())
+        } catch (error: Exception) {
+            fail(result, error)
+        }
+    }
+
+    private fun handlePeerSave(call: MethodCall, result: MethodChannel.Result) {
+        val slot = peerStorage
+        if (slot == null) {
+            slotNotConfigured(result)
+            return
+        }
+        val payload = call.argument<String>("payload")
+        if (payload == null) {
+            result.error(
+                G2dProtectionException.WRITE_FAILED,
+                "the peer records payload is missing",
+                null,
+            )
+            return
+        }
+        try {
+            slot.saveRecord(payload)
             result.success(null)
         } catch (error: Exception) {
             fail(result, error)

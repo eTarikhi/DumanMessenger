@@ -58,6 +58,12 @@ class FakeIdentityPlatform {
   /// When set, `loadBindings` returns this instead of [storedBindings].
   String? bindingsLoadOverride;
 
+  /// Stands in for the peer slot: the payload the platform holds there.
+  String? storedPeers;
+
+  /// When set, `loadPeers` returns this instead of [storedPeers].
+  String? peersLoadOverride;
+
   /// Every call the adapter made, in order.
   final List<MethodCall> calls = <MethodCall>[];
 
@@ -100,6 +106,17 @@ class FakeIdentityPlatform {
   /// Number of `saveBindings` calls that reached the platform.
   int get bindingSaveCount =>
       calls.where((MethodCall call) => call.method == 'saveBindings').length;
+
+  /// Number of `savePeers` calls that reached the platform.
+  int get peerSaveCount =>
+      calls.where((MethodCall call) => call.method == 'savePeers').length;
+
+  /// Every `savePeers` payload, in order, as sent.
+  List<String> get savedPeerPayloads => calls
+      .where((MethodCall call) => call.method == 'savePeers')
+      .map((MethodCall call) =>
+          (call.arguments as Map<Object?, Object?>)['payload']! as String)
+      .toList();
 
   /// Payloads sent to `save`, decoded for assertions.
   List<Map<String, Object?>> get savedPayloads => calls
@@ -177,6 +194,15 @@ class FakeIdentityPlatform {
       case 'deleteBindings':
         storedBindings = null;
         bindingsLoadOverride = null;
+        return null;
+      case 'loadPeers':
+        if (persistentLoadFailure != null) {
+          throw persistentLoadFailure!;
+        }
+        return peersLoadOverride ?? storedPeers;
+      case 'savePeers':
+        final arguments = call.arguments as Map<Object?, Object?>;
+        storedPeers = arguments['payload']! as String;
         return null;
     }
     throw MissingPluginException('unknown identity method ${call.method}');

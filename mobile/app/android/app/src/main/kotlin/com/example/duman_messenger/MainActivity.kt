@@ -105,6 +105,15 @@ class MainActivity : FlutterActivity() {
             directoryName = "bindings",
             wrappingKeyAlias = "g2d.bindings.v1",
         )
+        // Imported peers get a sixth slot of their own. Same envelope, own directory and
+        // own alias, so peer records share no key with the identity, its key material,
+        // the conversations, the messages or this device's own binding.
+        val peerStorage = G2dIdentityStorage(
+            applicationContext.filesDir,
+            identityKeyring,
+            directoryName = "peers",
+            wrappingKeyAlias = "g2d.peers.v1",
+        )
         val handler = G2dIdentityChannelHandler(
             G2dCapabilityProbe(identityKeyring),
             identityStorage,
@@ -112,6 +121,7 @@ class MainActivity : FlutterActivity() {
             conversationStorage,
             messageStorage,
             bindingStorage,
+            peerStorage,
         )
         identityChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,

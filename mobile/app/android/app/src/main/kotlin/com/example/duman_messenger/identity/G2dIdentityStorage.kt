@@ -50,11 +50,13 @@ internal class G2dStorageIndex(val keyId: ByteArray, val generation: Long)
  * Keystore key, so the discarded identity can never be decrypted again. It
  * recreates nothing.
  *
- * [directoryName] and [wrappingKeyAlias] exist so tests can run against their own
- * directory and their own Keystore alias. Instrumented tests delete what they
- * create, and they must never be able to delete a real identity: production uses
- * the defaults (`identity`, `g2d.identity.wrap.v1`), and nothing else in the app
- * passes these arguments.
+ * [directoryName] and [wrappingKeyAlias] are how each slot is separated. Production
+ * runs six of them — the identity record on the defaults (`identity`,
+ * `g2d.identity.wrap.v1`) and, each with its own directory and alias,
+ * `identity_keys`, `conversations`, `messages`, `bindings` and `peers` — so no slot
+ * shares a wrapping key with another and clearing one cannot clear the rest.
+ * Instrumented tests pass their own pair and delete only what they create; they must
+ * never be able to delete a real identity.
  */
 internal class G2dIdentityStorage(
     baseDir: File,
