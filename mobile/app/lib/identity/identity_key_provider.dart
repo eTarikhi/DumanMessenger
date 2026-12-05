@@ -51,11 +51,9 @@ class G2dIdentityKeyProvider {
     Random? random,
     Ed25519? ed25519,
     X25519? x25519,
-    Sha256? sha256,
   })  : _random = random ?? Random.secure(),
         _ed25519 = ed25519 ?? Ed25519(),
         _x25519 = x25519 ?? X25519(),
-        _sha256 = sha256 ?? Sha256();
 
   /// Provider name recorded in the identity record's key handle.
   ///
@@ -76,7 +74,6 @@ class G2dIdentityKeyProvider {
   final Random _random;
   final Ed25519 _ed25519;
   final X25519 _x25519;
-  final Sha256 _sha256;
 
   /// Generates a new identity keypair set and proves it works.
   ///
@@ -126,9 +123,9 @@ class G2dIdentityKeyProvider {
       ..setRange(0, domain.length, domain)
       ..setRange(domain.length, domain.length + ed25519PublicKey.length,
           ed25519PublicKey);
-    // A static method cannot read `_sha256`, and hiding an instance behind a static
-    // call is not worth a second implementation: the same `Sha256()` the provider is
-    // constructed with, applied to the same domain-prefixed bytes.
+    // The provider holds no hash instance: the fingerprint rule is one static function
+    // over one domain-prefixed byte string, and `fingerprint(material)` delegates to it
+    // so an injected hasher could never produce a second answer.
     final Hash hash = await Sha256().hash(input);
     return hash.bytes
         .map((int byte) => byte.toRadixString(16).padLeft(2, '0'))

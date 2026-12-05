@@ -103,19 +103,30 @@ class G2dPeerEntry {
     if (fingerprint is! String || binding is! String) {
       throw const FormatException('A peer entry needs a fingerprint and a binding.');
     }
-    // The stored value is untrusted bytes from disk: it must be a string before it is
-    // handed to a parser that takes one. No coercion, and no binding is invented for a
-    // value that is not one.
-    if (observed != null && observed is! String) {
-      throw const FormatException('A stored observed binding must be text.');
-    }
+    // Decode to a typed value *before* parsing: the parser takes a String, and storage
+    // hands back an Object. Coercion here would turn 42 into "42" and let a damaged
+    // record reach the binding reader as if it were text.
+    final String? observedText = _optionalText(observed, 'observedBinding');
     return G2dPeerEntry(
       identityFingerprint: fingerprint,
       binding: G2dKeyBinding.fromBase64Url(binding),
       record: G2dIdentityBindingRecord.fromMap(value['record']),
       observedBinding:
-          observed == null ? null : G2dKeyBinding.fromBase64Url(observed),
+          observedText == null ? null : G2dKeyBinding.fromBase64Url(observedText),
     );
+  }
+
+  /// Storage boundary: `null` stays `null`, text stays text, and everything else — a
+  /// number, a list, a map — is a [FormatException] rather than something a parser is
+  /// asked to interpret.
+  static String? _optionalText(Object? value, String label) {
+    if (value == null) {
+      return null;
+    }
+    if (value is! String) {
+      throw FormatException('A stored $label must be text.');
+    }
+    return value;
   }
 
   /// Never prints fingerprints or keys: a peer entry can reach a log.
