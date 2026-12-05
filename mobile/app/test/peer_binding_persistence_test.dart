@@ -243,8 +243,10 @@ void main() {
         (await repository.importBinding(peer.binding.toBase64Url())).entry!;
 
     // The same identity root with a different exchange key: the binding verifies, so
-    // only the record's own account of which key it describes can catch this.
-    final _Peer sibling = await _makePeer(23, exchangeBase: 91, generation: 2);
+    // only the record's own account of which key it describes can catch this. Generation
+    // 1 on purpose — a later generation would have to name a predecessor, and this
+    // fixture is about a key that is *not* the pinned one, not about a chain.
+    final _Peer sibling = await _makePeer(23, exchangeBase: 91);
     expect(entry.identityFingerprint,
         await G2dIdentityKeyProvider.fingerprintOfPublicKey(
             sibling.binding.ed25519PublicKey),
