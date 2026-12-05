@@ -1,0 +1,442 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import '../identity/binding_trust.dart';
+import '../identity/peer_binding_repository.dart';
+import '../identity/peer_binding_store.dart';
+import '../widgets/app_page_body.dart';
+import '../widgets/foundation_notice.dart';
+
+/// The abbreviation this screen shows for a peer fingerprint.
+///
+/// Eight hex characters at each end are enough to tell two peers apart on a list and are
+/// **not** the value a person compares out of band: the full fingerprint is what the
+/// comparison ceremony uses, and this screen deliberately has no way to copy one.
+String formatPeerFingerprintForDisplay(String fingerprint) {
+  if (fingerprint.length != 64) {
+    // Every stored fingerprint is validated before it is stored, so this is a state the
+    // screen should never see. A dash is still better than throwing inside a build.
+    return '—';
+  }
+  return '${fingerprint.substring(0, 8)}…${fingerprint.substring(56)}';
+}
+
+/// Peer bindings: import, look at, and decide about.
+///
+/// What this screen can honestly offer is small. A pasted binding is a statement the
+/// other device signed about its own two public keys; checking it proves only that the
+/// two keys belong together. It does not prove who sent the text, and there is no
+/// transport, no session and no encrypted conversation behind any of it. So the screen
+/// never says a peer was "authenticated", and importing never trusts anything: the
+/// person has to ask for that, and the only state that counts as trust is the one an
+/// explicit tap produced.
+class PeerBindingsScreen extends StatefulWidget {
+  const PeerBindingsScreen({super.key, this.repository});
+
+  /// The application's peer repository, created in `main` over the encrypted peer slot.
+  ///
+  /// Optional so tests can inject their own store; a screen built without one keeps its
+  /// peers in memory for its own lifetime and says so.
+  final G2dPeerBindingRepository? repository;
+
+  @override
+  State<PeerBindingsScreen> createState() => _PeerBindingsScreenState();
+}
+
+class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
+  late final G2dPeerBindingRepository _repository;
+  final TextEditingController _controller = TextEditingController();
+
+  List<G2dPeerEntry>? _peers;
+  String? _loadError;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _repository = widget.repository ??
+        G2dPeerBindingRepository(store: G2dInMemoryPeerBindingStore());
+    unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    try {
+      final List<G2dPeerEntry> loaded = await _repository.list();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _peers = loaded;
+        _loadError = null;
+      });
+    } on G2dPeerStorageException catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _peers = null;
+        _loadError = error.message;
+      });
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _peers = null;
+        _loadError = 'the peer records could not be read';
+      });
+    }
+  }
+
+  Future<void> _import() async {
+    if (_busy) {
+      return;
+    }
+    setState(() => _busy = true);
+
+    G2dPeerImportResult? result;
+    try {
+      result = await _repository.importBinding(_controller.text);
+    } catch (_) {
+      // The repository turns every refusal into a status; an escaping error would mean
+      // it failed in a way it did not describe, and this screen still must not claim a
+      // write happened.
+      result = null;
+    }
+    await _load();
+    if (!mounted) {
+      return;
+    }
+    setState(() => _busy = false);
+    if (result == null) {
+      _say('Nothing was imported.');
+      return;
+    }
+    if (result.isStored) {
+      _controller.clear();
+    }
+    _say(_messageFor(result.status));
+  }
+
+  Future<void> _decide(
+    Future<G2dPeerEntry> Function() action,
+    String success,
+  ) async {
+    if (_busy) {
+      return;
+    }
+    setState(() => _busy = true);
+
+    String message;
+    try {
+      await action();
+      message = success;
+    } on G2dBindingStateError {
+      // The repository refuses transitions that are not allowed from the current state.
+      // Its message names the state, which is true but reads like a log line; the
+      // sentence below is what a person needs.
+      message = 'That decision is not available for this peer right now.';
+    } on G2dPeerStorageException catch (error) {
+      message = error.message;
+    } catch (_) {
+      message = 'Nothing was changed.';
+    }
+
+    await _load();
+    if (!mounted) {
+      return;
+    }
+    setState(() => _busy = false);
+    _say(message);
+  }
+
+  void _say(String message) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  /// One fixed sentence per outcome. Never the reason string: those come from parsers,
+  /// and a parser message belongs in a test, not in front of a person.
+  static String _messageFor(G2dPeerImportStatus status) {
+    switch (status) {
+      case G2dPeerImportStatus.imported:
+        return 'Binding imported: the signature verifies. It is not trusted.';
+      case G2dPeerImportStatus.duplicate:
+        return 'That binding is already stored. Nothing changed.';
+      case G2dPeerImportStatus.identityChanged:
+        return 'This peer announced a new exchange key. The pinned key is unchanged '
+            'until you decide.';
+      case G2dPeerImportStatus.rejectedMalformed:
+        return 'That text is not a binding. Nothing was stored.';
+      case G2dPeerImportStatus.rejectedSignature:
+        return 'The signature on that binding does not verify. Nothing was stored.';
+      case G2dPeerImportStatus.rejectedSubstitution:
+        return 'That key does not continue the pinned chain, so it was not stored.';
+      case G2dPeerImportStatus.rejectedStorage:
+        return 'Peer storage could not be read or written. Nothing was changed.';
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Peer bindings')),
+      body: AppPageBody(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            const _NoticeCard(
+              key: Key('peer-explain'),
+              icon: Icons.help_outline,
+              title: 'A binding is a claim, not an authentication',
+              body: 'A pasted binding is a statement the other device signed about its '
+                  'own two public keys. Importing it proves the keys belong together. '
+                  'It does not prove who sent it, and this app has no transport, no '
+                  'session and no encrypted conversation.',
+            ),
+            if (!_repository.store.isPersistent) ...<Widget>[
+              const SizedBox(height: 12),
+              const _NoticeCard(
+                key: Key('peer-not-persistent'),
+                icon: Icons.memory,
+                title: 'These peers are kept for this session only',
+                body: 'No encrypted peer slot is wired up in this build, so this list '
+                    'is not written anywhere.',
+              ),
+            ],
+            const SizedBox(height: 20),
+            ..._buildBody(context),
+            const SizedBox(height: 24),
+            const FoundationNotice(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _buildBody(BuildContext context) {
+    if (_loadError != null) {
+      return <Widget>[
+        const _NoticeCard(
+          key: Key('peer-load-error'),
+          icon: Icons.error_outline,
+          title: 'Peer records could not be read',
+          body: 'Nothing has been changed or deleted. The stored records are still '
+              'there; this screen will not start over on top of them.',
+        ),
+        const SizedBox(height: 12),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: OutlinedButton.icon(
+            key: const Key('peer-retry'),
+            onPressed: _busy ? null : () => unawaited(_load()),
+            icon: const Icon(Icons.refresh),
+            label: const Text('Try again'),
+          ),
+        ),
+      ];
+    }
+
+    final List<G2dPeerEntry>? peers = _peers;
+    if (peers == null) {
+      return <Widget>[
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 12),
+          child: Text('Loading peer bindings…', key: Key('peer-loading')),
+        ),
+      ];
+    }
+
+    return <Widget>[
+      _buildImport(context),
+      const SizedBox(height: 24),
+      Text(
+        peers.isEmpty ? 'No peers yet' : '${peers.length} peer(s)',
+        key: const Key('peer-count'),
+        style: Theme.of(context).textTheme.titleMedium,
+      ),
+      const SizedBox(height: 8),
+      if (peers.isEmpty)
+        const Text(
+          'Nothing has been imported on this device yet.',
+          key: Key('peer-empty'),
+        ),
+      if (peers.isNotEmpty)
+        for (int index = 0; index < peers.length; index++)
+          _buildPeer(context, peers[index], index),
+    ];
+  }
+
+  Widget _buildImport(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        TextField(
+          key: const Key('peer-import-field'),
+          controller: _controller,
+          minLines: 1,
+          maxLines: 3,
+          decoration: const InputDecoration(
+            labelText: 'Pasted binding',
+            helperText: 'Base64URL text. Nothing is sent anywhere.',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: FilledButton.icon(
+            key: const Key('peer-import-action'),
+            onPressed: _busy ? null : () => unawaited(_import()),
+            icon: const Icon(Icons.add_link),
+            label: const Text('Import'),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPeer(BuildContext context, G2dPeerEntry entry, int index) {
+    final TextStyle? mono = Theme.of(context).textTheme.bodyMedium?.copyWith(
+          fontFamily: 'monospace',
+          letterSpacing: 0.4,
+        );
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Card(
+        key: Key('peer-card-$index'),
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                'Peer fingerprint (short form)',
+                style: Theme.of(context).textTheme.labelLarge,
+              ),
+              const SizedBox(height: 6),
+              Text(
+                formatPeerFingerprintForDisplay(entry.identityFingerprint),
+                key: Key('peer-fingerprint-$index'),
+                style: mono,
+              ),
+              const SizedBox(height: 10),
+              Text(
+                entry.state.label,
+                key: Key('peer-state-$index'),
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+              if (entry.observedBinding != null) ...<Widget>[
+                const SizedBox(height: 8),
+                Text(
+                  'A different exchange key was announced. The pinned key below is '
+                  'unchanged; accepting the change is the only thing that replaces it.',
+                  key: Key('peer-change-note-$index'),
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  if (entry.state == G2dIdentityVerificationState.bindingVerified)
+                    OutlinedButton.icon(
+                      key: Key('peer-trust-$index'),
+                      onPressed: _busy
+                          ? null
+                          : () => unawaited(_decide(
+                                () => _repository.trust(entry.identityFingerprint),
+                                'Peer trusted. This device now accepts the pinned key.',
+                              )),
+                      icon: const Icon(Icons.verified_user_outlined, size: 18),
+                      label: const Text('Trust'),
+                    ),
+                  if (entry.state == G2dIdentityVerificationState.identityChanged)
+                    FilledButton.icon(
+                      key: Key('peer-trust-changed-$index'),
+                      onPressed: _busy
+                          ? null
+                          : () => unawaited(_decide(
+                                () => _repository.trustChangedIdentity(
+                                    entry.identityFingerprint),
+                                'Changed key accepted. The displaced fingerprint is '
+                                    'kept in the record.',
+                              )),
+                      icon: const Icon(Icons.swap_horiz, size: 18),
+                      label: const Text('Trust changed identity'),
+                    ),
+                  if (entry.state != G2dIdentityVerificationState.bindingInvalid)
+                    TextButton.icon(
+                      key: Key('peer-reject-$index'),
+                      onPressed: _busy
+                          ? null
+                          : () => unawaited(_decide(
+                                () => _repository.reject(entry.identityFingerprint),
+                                'Peer rejected. The pinned fingerprint is kept as '
+                                    'evidence.',
+                              )),
+                      icon: const Icon(Icons.block, size: 18),
+                      label: const Text('Reject'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _NoticeCard extends StatelessWidget {
+  const _NoticeCard({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.body,
+  });
+
+  final IconData icon;
+  final String title;
+  final String body;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    return Card(
+      color: colors.surfaceContainerHighest,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Icon(icon, color: colors.onSurfaceVariant),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    title,
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: 4),
+                  Text(body, style: Theme.of(context).textTheme.bodySmall),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

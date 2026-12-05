@@ -10,6 +10,8 @@ import 'identity/identity_channel.dart';
 import 'messages/message_repository.dart';
 import 'messages/message_store_android.dart';
 import 'identity/identity_runtime_controller.dart';
+import 'identity/peer_binding_repository.dart';
+import 'identity/peer_binding_store.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -55,11 +57,20 @@ void main() {
     store: G2dKeystoreMessageStore(channel: G2dIdentityChannel()),
   );
 
+  // Imported peers live in a sixth encrypted slot, under their own Keystore alias.
+  // A peer record is a pinned public binding plus the decision a person made about it;
+  // if the slot cannot be read, the screen says so and writes nothing, rather than
+  // starting over on top of records it could not read.
+  final peerBindingRepository = G2dPeerBindingRepository(
+    store: G2dKeystorePeerBindingStore(channel: G2dIdentityChannel()),
+  );
+
   runApp(
     DumanMessengerApp(
       identityRuntime: identityRuntime,
       conversationRepository: conversationRepository,
       messageRepository: messageRepository,
+      peerBindingRepository: peerBindingRepository,
     ),
   );
 }

@@ -16,6 +16,8 @@ import 'screens/my_identity_screen.dart';
 import 'screens/conversation_list_screen.dart';
 import 'screens/diagnostics_screen.dart';
 import 'screens/onboarding_screen.dart';
+import 'screens/peer_bindings_screen.dart';
+import 'identity/peer_binding_repository.dart';
 import 'screens/settings_screen.dart';
 
 class DumanMessengerApp extends StatefulWidget {
@@ -27,6 +29,7 @@ class DumanMessengerApp extends StatefulWidget {
     this.identityRuntime,
     this.conversationRepository,
     this.messageRepository,
+    this.peerBindingRepository,
   });
 
   final BleDiagnosticApi? bleDiagnosticApi;
@@ -49,6 +52,11 @@ class DumanMessengerApp extends StatefulWidget {
   /// The application's message repository, created in `main`. Optional for the
   /// same reason as the conversation repository.
   final G2dMessageRepository? messageRepository;
+
+  /// The application's peer repository, created in `main` over the encrypted peer
+  /// slot. Optional so tests can build the app without a platform behind them; the
+  /// peers screen then keeps its list in memory and says it persists nothing.
+  final G2dPeerBindingRepository? peerBindingRepository;
 
   @override
   State<DumanMessengerApp> createState() => _DumanMessengerAppState();
@@ -94,6 +102,9 @@ class _DumanMessengerAppState extends State<DumanMessengerApp> {
             AppRoutes.conversations: (_) => ConversationListScreen(
               repository: widget.conversationRepository,
               messageRepository: widget.messageRepository,
+            ),
+            AppRoutes.peers: (_) => PeerBindingsScreen(
+              repository: widget.peerBindingRepository,
             ),
             AppRoutes.identity: (_) => MyIdentityScreen(
               identityRuntime: widget.identityRuntime,

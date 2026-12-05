@@ -3,6 +3,7 @@ abstract final class AppRoutes {
   static const conversations = '/conversations';
   static const conversationDetail = '/conversations/detail';
   static const identity = '/identity';
+  static const peers = '/peers';
   static const settings = '/settings';
   static const diagnostics = '/diagnostics';
   static const bleDiagnostics = '/diagnostics/ble';

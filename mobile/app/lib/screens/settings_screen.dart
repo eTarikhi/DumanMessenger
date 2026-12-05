@@ -67,6 +67,13 @@ class SettingsScreen extends StatelessWidget {
             const FoundationNotice(),
             const SizedBox(height: 12),
             OutlinedButton.icon(
+              key: const Key('settings-open-peers'),
+              onPressed: () => Navigator.of(context).pushNamed(AppRoutes.peers),
+              icon: const Icon(Icons.people_outline),
+              label: const Text('Peer bindings'),
+            ),
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
               key: const Key('settings-open-diagnostics'),
               onPressed: () =>
                   Navigator.of(context).pushNamed(AppRoutes.diagnostics),
