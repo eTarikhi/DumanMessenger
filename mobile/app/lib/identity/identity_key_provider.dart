@@ -126,7 +126,10 @@ class G2dIdentityKeyProvider {
       ..setRange(0, domain.length, domain)
       ..setRange(domain.length, domain.length + ed25519PublicKey.length,
           ed25519PublicKey);
-    final Hash hash = await _sha256.hash(input);
+    // A static method cannot read `_sha256`, and hiding an instance behind a static
+    // call is not worth a second implementation: the same `Sha256()` the provider is
+    // constructed with, applied to the same domain-prefixed bytes.
+    final Hash hash = await Sha256().hash(input);
     return hash.bytes
         .map((int byte) => byte.toRadixString(16).padLeft(2, '0'))
         .join();

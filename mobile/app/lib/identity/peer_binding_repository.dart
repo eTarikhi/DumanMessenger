@@ -103,8 +103,11 @@ class G2dPeerEntry {
     if (fingerprint is! String || binding is! String) {
       throw const FormatException('A peer entry needs a fingerprint and a binding.');
     }
+    // The stored value is untrusted bytes from disk: it must be a string before it is
+    // handed to a parser that takes one. No coercion, and no binding is invented for a
+    // value that is not one.
     if (observed != null && observed is! String) {
-      throw const FormatException('Invalid observed binding.');
+      throw const FormatException('A stored observed binding must be text.');
     }
     return G2dPeerEntry(
       identityFingerprint: fingerprint,

@@ -1,5 +1,6 @@
 import 'package:cryptography/cryptography.dart';
 import 'package:duman_messenger/identity/binding_trust.dart';
+import 'package:duman_messenger/identity/identity_key_provider.dart';
 import 'package:duman_messenger/identity/key_binding.dart';
 import 'package:duman_messenger/identity/peer_binding_repository.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -29,7 +30,8 @@ void main() {
     expect(result.entry!.state, G2dIdentityVerificationState.bindingVerified);
     expect(result.entry!.isTrusted, isFalse);
     expect((await store.load()).single.identityFingerprint,
-        await _fingerprintOf(peer.binding));
+        await G2dIdentityKeyProvider.fingerprintOfPublicKey(
+            peer.binding.ed25519PublicKey));
   });
 
   test('text that is not a binding is refused before anything is written', () async {
@@ -144,6 +146,32 @@ void main() {
     expect(rejected.binding.toBytes(), promoted.binding.toBytes());
     expect(rejected.isTrusted, isFalse);
   });
+
+  test('a persisted observed value that is not a binding fails safely', () async {
+    final _Peer peer = await _makePeer(23);
+    final G2dPeerEntry entry =
+        (await repository.importBinding(peer.binding.toBase64Url())).entry!;
+
+    // Straight from disk, as a damaged record would arrive.
+    for (final Object? damaged in <Object?>[42, <String>['x'], '', 'not-a-binding']) {
+      expect(
+        () => G2dPeerEntry.fromMap(<String, Object?>{
+          'identityFingerprint': entry.identityFingerprint,
+          'binding': peer.binding.toBase64Url(),
+          'record': entry.record.toMap(),
+          'observedBinding': damaged,
+        }),
+        throwsA(anyOf(isA<FormatException>(), isA<G2dKeyBindingFormatException>())),
+        reason: 'observed=$damaged',
+      );
+    }
+
+    // The stored pin is exactly what it was: the refusals rewrote nothing.
+    final G2dPeerEntry stored = (await store.load()).single;
+    expect(stored.binding.toBytes(), peer.binding.toBytes());
+    expect(stored.observedBinding, isNull);
+    expect(stored.isTrusted, isFalse);
+  });
 }
 
 class _Peer {
@@ -152,10 +180,6 @@ class _Peer {
   final G2dKeyBinding binding;
 }
 
-Future<String> _fingerprintOf(G2dKeyBinding binding) async =>
-    // The repository derives it with the same rule; tests only need a string to compare.
-    (await G2dKeyBinding.fromBase64Url(binding.toBase64Url())).toBase64Url().length.toString();
-
 Future<_Peer> _makePeer(
   int identityBase, {
   int? exchangeBase,
@@ -163,6 +187,7 @@ Future<_Peer> _makePeer(
   G2dKeyBinding? previous,
 }) async {
   final List<int> seed = List<int>.generate(32, (int i) => (identityBase + i) & 0xFF);
+  // The public key the fixture expects the signer to end up with.
   final SimpleKeyPair pair = await Ed25519().newKeyPairFromSeed(seed);
   final SimplePublicKey publicKey = await pair.extractPublicKey();
   final List<int> exchangeSeed =
@@ -170,12 +195,12 @@ Future<_Peer> _makePeer(
   final SimplePublicKey exchange =
       await (await X25519().newKeyPairFromSeed(exchangeSeed)).extractPublicKey();
 
-  return _Peer(
-    binding: await G2dKeyBinding.sign(
+  final G2dKeyBinding binding = await G2dKeyBinding.sign(
       ed25519Seed: seed,
       x25519PublicKey: exchange.bytes,
       generation: generation,
       previousBindingDigest: previous == null ? null : await previous.digest(),
-    ),
   );
+  expect(binding.ed25519PublicKey, publicKey.bytes, reason: 'fixture sanity');
+  return _Peer(binding: binding);
 }
