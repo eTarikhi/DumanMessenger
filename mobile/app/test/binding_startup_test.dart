@@ -4,6 +4,7 @@ import 'package:duman_messenger/identity/identity_key_material.dart';
 import 'package:duman_messenger/identity/identity_runtime_controller.dart';
 import 'package:duman_messenger/identity/identity_service.dart';
 import 'package:duman_messenger/identity/key_binding.dart';
+import 'package:duman_messenger/identity/key_binding_store.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -104,6 +105,16 @@ void main() {
     platform.storedBindings = damaged;
     final int before = platform.bindingSaveCount;
 
+    // The store's contract is a type: whatever part of the document failed — the JSON
+    // envelope, the version, the encoding, or the binding's own strict decoder — what
+    // comes back is one `G2dIdentityBindingException`. The sentence inside it is prose
+    // for a human and is deliberately not asserted here, so rewording it can never turn
+    // a corruption test red.
+    await expectLater(
+      G2dKeystoreKeyBindingStore(channel: G2dIdentityChannel()).load(),
+      throwsA(isA<G2dIdentityBindingException>()),
+    );
+
     expect(await runtime.ensureKeyBinding(), isNull);
 
     // The slot answered — it read fine and held something that is not a binding. That is
@@ -111,7 +122,7 @@ void main() {
     // apart so a caller can tell "the Keystore is gone" from "these bytes are wrong".
     expect(runtime.lastKeyBindingOutcome, G2dKeyBindingInitOutcome.refused);
     expect(runtime.lastKeyBindingStage, 'bindings slot');
-    expect(runtime.lastKeyBindingError, contains('could not be read'));
+    expect(runtime.lastKeyBindingError, isNotNull);
     expect(platform.bindingSaveCount, before, reason: 'nothing may be written over it');
     expect(platform.storedBindings, damaged);
   });
