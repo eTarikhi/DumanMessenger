@@ -3,6 +3,7 @@ import 'package:duman_messenger/identity/binding_trust.dart';
 import 'package:duman_messenger/identity/identity_key_provider.dart';
 import 'package:duman_messenger/identity/key_binding.dart';
 import 'package:duman_messenger/identity/peer_binding_repository.dart';
+import 'package:duman_messenger/identity/peer_binding_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Focused tests for importing peer bindings and for the trust transitions over them.
@@ -172,6 +173,110 @@ void main() {
     expect(stored.observedBinding, isNull);
     expect(stored.isTrusted, isFalse);
   });
+
+  test('a rotation for a rejected peer is refused and writes nothing', () async {
+    final _CountingStore store = _CountingStore();
+    final G2dPeerBindingRepository repository =
+        G2dPeerBindingRepository(store: store);
+    final _Peer first = await _makePeer(61);
+    final _Peer rotated = await _makePeer(61, exchangeBase: 83, generation: 2,
+        previous: first.binding);
+
+    await repository.importBinding(first.binding.toBase64Url());
+    final G2dPeerEntry rejected =
+        await repository.reject((await store.load()).single.identityFingerprint);
+    expect(rejected.state, G2dIdentityVerificationState.bindingInvalid);
+    final List<int> pin = rejected.binding.toBytes();
+    final int savesAfterReject = store.saves;
+
+    final G2dPeerImportResult attempt =
+        await repository.importBinding(rotated.binding.toBase64Url());
+
+    expect(attempt.status, G2dPeerImportStatus.peerPreviouslyRejected);
+    expect(attempt.entry!.state, G2dIdentityVerificationState.bindingInvalid);
+    expect(attempt.entry!.binding.toBytes(), pin, reason: 'pin untouched');
+    expect(store.saves, savesAfterReject, reason: 'zero writes for the refusal');
+
+    final G2dPeerEntry stored = (await store.load()).single;
+    expect(stored.state, G2dIdentityVerificationState.bindingInvalid);
+    expect(stored.binding.toBytes(), pin);
+    expect(stored.observedBinding, isNull,
+        reason: 'the rotation is not recorded as a pending decision either');
+  });
+
+  test('repeated rejection is idempotent and writes nothing', () async {
+    final _CountingStore store = _CountingStore();
+    final G2dPeerBindingRepository repository =
+        G2dPeerBindingRepository(store: store, nowMillis: () => 5000);
+    final _Peer peer = await _makePeer(67);
+    await repository.importBinding(peer.binding.toBase64Url());
+
+    final int beforeReject = store.saves;
+    final G2dPeerEntry first =
+        await repository.reject((await store.load()).single.identityFingerprint);
+    expect(store.saves, beforeReject + 1);
+
+    final int afterFirstReject = store.saves;
+    final G2dPeerEntry second = await repository.reject(first.identityFingerprint);
+
+    expect(store.saves, afterFirstReject, reason: 'no second write');
+    expect(second.state, G2dIdentityVerificationState.bindingInvalid);
+    expect(second.record.stateChangedAtMillis, first.record.stateChangedAtMillis);
+    expect(second.record.reason, first.record.reason);
+    expect(second.binding.toBytes(), first.binding.toBytes());
+  });
+
+  test('a rejected peer cannot be trusted', () async {
+    final _CountingStore store = _CountingStore();
+    final G2dPeerBindingRepository repository =
+        G2dPeerBindingRepository(store: store);
+    final _Peer peer = await _makePeer(71);
+    await repository.importBinding(peer.binding.toBase64Url());
+    final G2dPeerEntry rejected =
+        await repository.reject((await store.load()).single.identityFingerprint);
+    final int saves = store.saves;
+
+    await expectLater(
+      repository.trust(rejected.identityFingerprint),
+      throwsA(isA<G2dBindingStateError>()),
+    );
+    expect(store.saves, saves, reason: 'a refused transition writes nothing');
+    expect((await store.load()).single.isTrusted, isFalse);
+  });
+
+  test('a failed write on first contact is a status, not an exception', () async {
+    final _CountingStore store = _CountingStore(failSave: true);
+    final G2dPeerBindingRepository repository =
+        G2dPeerBindingRepository(store: store);
+    final _Peer peer = await _makePeer(73);
+
+    final G2dPeerImportResult result =
+        await repository.importBinding(peer.binding.toBase64Url());
+
+    expect(result.status, G2dPeerImportStatus.rejectedStorage);
+    expect(result.entry, isNull);
+    expect(await store.load(), isEmpty);
+  });
+
+  test('a failed write during a change is a status and the pin stays', () async {
+    final _CountingStore store = _CountingStore();
+    final G2dPeerBindingRepository repository =
+        G2dPeerBindingRepository(store: store);
+    final _Peer first = await _makePeer(79);
+    final _Peer rotated = await _makePeer(79, exchangeBase: 89, generation: 2,
+        previous: first.binding);
+    await repository.importBinding(first.binding.toBase64Url());
+
+    store.failSave = true;
+    final G2dPeerImportResult result =
+        await repository.importBinding(rotated.binding.toBase64Url());
+
+    expect(result.status, G2dPeerImportStatus.rejectedStorage);
+    final G2dPeerEntry stored = (await store.load()).single;
+    expect(stored.binding.toBytes(), first.binding.toBytes(), reason: 'pin unchanged');
+    expect(stored.state, G2dIdentityVerificationState.bindingVerified);
+    expect(stored.observedBinding, isNull);
+  });
 }
 
 class _Peer {
@@ -203,4 +308,38 @@ Future<_Peer> _makePeer(
   );
   expect(binding.ed25519PublicKey, publicKey.bytes, reason: 'fixture sanity');
   return _Peer(binding: binding);
+}
+
+/// A store that counts commits and can refuse them.
+///
+/// The in-memory production double cannot answer "did this call write?", and that is the
+/// question several tests above are actually about.
+class _CountingStore implements G2dPeerBindingStore {
+  _CountingStore({List<G2dPeerEntry>? initial, this.failSave = false})
+      : _entries = <G2dPeerEntry>[...?initial];
+
+  List<G2dPeerEntry> _entries;
+
+  bool failSave;
+
+  int saves = 0;
+
+  @override
+  String get storeKind => 'counting';
+
+  @override
+  bool get isPersistent => true;
+
+  @override
+  Future<List<G2dPeerEntry>> load() async =>
+      List<G2dPeerEntry>.unmodifiable(_entries);
+
+  @override
+  Future<void> save(List<G2dPeerEntry> peers) async {
+    saves += 1;
+    if (failSave) {
+      throw const G2dPeerStorageException('the peer records could not be written');
+    }
+    _entries = <G2dPeerEntry>[...peers];
+  }
 }

@@ -365,6 +365,59 @@ void main() {
       reason: 'peers use their own methods and no other slot is touched',
     );
   });
+
+  test('a rejected peer stays rejected when a rotation is imported', () async {
+    final _Peer peer = await _makePeer(53);
+    final _Peer rotated = await _makePeer(53, exchangeBase: 97, generation: 2,
+        previous: peer.binding);
+    expect(
+      (await repository.importBinding(peer.binding.toBase64Url())).status,
+      G2dPeerImportStatus.imported,
+    );
+    final String fingerprint = (await relaunchedStore().load()).single.identityFingerprint;
+    expect((await repository.reject(fingerprint)).state,
+        G2dIdentityVerificationState.bindingInvalid);
+
+    final int writes = platform.peerSaveCount;
+    final String storedDocument = platform.storedPeers!;
+
+    final G2dPeerImportResult attempt =
+        await relaunchedRepository().importBinding(rotated.binding.toBase64Url());
+
+    expect(attempt.status, G2dPeerImportStatus.peerPreviouslyRejected);
+    expect(platform.peerSaveCount, writes, reason: 'zero writes for the refusal');
+    expect(platform.storedPeers, storedDocument,
+        reason: 'the stored document is byte-identical');
+
+    // The same binding again is not a duplicate either: the peer stays rejected.
+    expect(
+      (await relaunchedRepository().importBinding(peer.binding.toBase64Url())).status,
+      G2dPeerImportStatus.peerPreviouslyRejected,
+    );
+
+    final G2dPeerEntry afterReload = (await relaunchedStore().load()).single;
+    expect(afterReload.state, G2dIdentityVerificationState.bindingInvalid);
+    expect(afterReload.binding.toBytes(), peer.binding.toBytes(),
+        reason: 'the pin survives the refusal and the reload');
+    expect(afterReload.isTrusted, isFalse);
+  });
+
+  test('a rejected peer is still rejected after a fresh store is built', () async {
+    final _Peer peer = await _makePeer(59);
+    await repository.importBinding(peer.binding.toBase64Url());
+    final String fingerprint = (await relaunchedStore().load()).single.identityFingerprint;
+    await repository.reject(fingerprint);
+
+    // Nothing about the rejection depends on the instance that made it.
+    final G2dPeerEntry reloaded = (await relaunchedStore().load()).single;
+    expect(reloaded.state, G2dIdentityVerificationState.bindingInvalid);
+    expect(reloaded.binding.toBytes(), peer.binding.toBytes());
+    expect(reloaded.isTrusted, isFalse);
+    await expectLater(
+      relaunchedRepository().trust(fingerprint),
+      throwsA(isA<G2dBindingStateError>()),
+    );
+  });
 }
 
 class _Peer {

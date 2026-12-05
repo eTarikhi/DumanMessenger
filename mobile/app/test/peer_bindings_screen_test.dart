@@ -1,11 +1,13 @@
 import 'package:cryptography/cryptography.dart';
 import 'package:duman_messenger/identity/binding_trust.dart';
+import 'package:duman_messenger/identity/identity_models.dart';
 import 'package:duman_messenger/identity/identity_channel.dart';
 import 'package:duman_messenger/identity/key_binding.dart';
 import 'package:duman_messenger/identity/peer_binding_repository.dart';
 import 'package:duman_messenger/identity/peer_binding_store.dart';
 import 'package:duman_messenger/screens/peer_bindings_screen.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'identity_fake_platform.dart';
@@ -55,6 +57,14 @@ void main() {
   String textOf(WidgetTester tester, Key key) =>
       tester.widget<Text>(find.byKey(key)).data ?? '';
 
+  /// Answers the confirmation dialog. Its buttons sit in an overlay, not a scroll view,
+  /// so they are tapped directly rather than scrolled into place.
+  Future<void> answerDialog(WidgetTester tester, {required bool accept}) async {
+    await tester.tap(find.byKey(
+        Key(accept ? 'peer-dialog-confirm' : 'peer-dialog-cancel')));
+    await tester.pumpAndSettle();
+  }
+
   testWidgets('an import is verified, listed, and never trusted', (tester) async {
     final G2dPeerBindingRepository repository = await pumpScreen(tester);
     final _Peer peer = await _makePeer(3);
@@ -74,18 +84,31 @@ void main() {
     expect(stored.state, G2dIdentityVerificationState.bindingVerified);
   });
 
-  testWidgets('the screen shows an abbreviation, never the full material',
+  testWidgets('the full fingerprint is hidden until it is asked for',
       (tester) async {
     final G2dPeerBindingRepository repository = await pumpScreen(tester);
     final _Peer peer = await _makePeer(5);
     await importText(tester, peer.binding.toBase64Url());
 
     final String fingerprint = (await repository.list()).single.identityFingerprint;
+    final String grouped =
+        G2dIdentityRecord.formatFingerprintForDisplay(fingerprint);
+
+    // Default: abbreviation only, and no complete fingerprint anywhere.
     expect(textOf(tester, const Key('peer-fingerprint-0')),
         formatPeerFingerprintForDisplay(fingerprint));
-    expect(find.text(fingerprint), findsNothing, reason: 'no full fingerprint');
+    expect(find.byKey(const Key('peer-full-fingerprint-0')), findsNothing);
+    expect(find.text(grouped), findsNothing, reason: 'not revealed by default');
     expect(find.text(peer.binding.toBase64Url()), findsNothing,
         reason: 'no binding text on screen');
+
+    await tapKey(tester, const Key('peer-reveal-0'));
+    expect(tester.widget<SelectableText>(
+            find.byKey(const Key('peer-full-fingerprint-0'))).data, grouped);
+
+    await tapKey(tester, const Key('peer-reveal-0'));
+    expect(find.byKey(const Key('peer-full-fingerprint-0')), findsNothing,
+        reason: 'hiding it again removes it');
   });
 
   testWidgets('a duplicate import changes nothing', (tester) async {
@@ -144,6 +167,8 @@ void main() {
     expect(pending.isTrusted, isFalse);
 
     await tapKey(tester, const Key('peer-trust-changed-0'));
+    expect(find.byKey(const Key('peer-dialog-fingerprint')), findsOneWidget);
+    await answerDialog(tester, accept: true);
 
     expect(textOf(tester, const Key('peer-state-0')), 'Accepted by you');
     final G2dPeerEntry accepted = (await repository.list()).single;
@@ -159,8 +184,14 @@ void main() {
     await importText(tester, peer.binding.toBase64Url());
 
     await tapKey(tester, const Key('peer-reject-0'));
+    expect(find.byKey(const Key('peer-dialog-fingerprint')), findsOneWidget,
+        reason: 'the dialog shows the fingerprint being rejected');
+    expect(find.textContaining('cannot be undone'), findsOneWidget);
+    await answerDialog(tester, accept: true);
 
-    expect(textOf(tester, const Key('peer-state-0')), contains('Binding invalid'));
+    // What this device did, not a verdict about a signature.
+    expect(textOf(tester, const Key('peer-state-0')), contains('Rejected on this device'));
+    expect(textOf(tester, const Key('peer-state-0')), isNot(contains('Binding invalid')));
     expect(find.byKey(const Key('peer-card-0')), findsOneWidget,
         reason: 'rejection is not deletion');
     expect(find.byKey(const Key('peer-reject-0')), findsNothing);
@@ -170,6 +201,12 @@ void main() {
     expect(rejected.binding.toBytes(), peer.binding.toBytes(),
         reason: 'the pin survives the rejection');
     expect(rejected.isTrusted, isFalse);
+
+    // Re-importing the same binding does not reopen the peer.
+    await importText(tester, peer.binding.toBase64Url());
+    expect(find.text('This peer was rejected on this device. Nothing was imported.'),
+        findsOneWidget);
+    expect((await repository.list()).single.state, rejected.state);
   });
 
   testWidgets('text that is not a binding is refused in a sentence', (tester) async {
@@ -257,6 +294,98 @@ void main() {
     expect(find.textContaining('no transport, no session'),
         findsOneWidget);
   });
+
+  testWidgets('copy puts exactly the full fingerprint on the clipboard',
+      (tester) async {
+    final G2dPeerBindingRepository repository = await pumpScreen(tester);
+    final _Peer peer = await _makePeer(23);
+    await importText(tester, peer.binding.toBase64Url());
+
+    String? copied;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (MethodCall call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map<Object?, Object?>)['text'] as String?;
+        }
+        return null;
+      },
+    );
+    addTearDown(() => tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, null));
+
+    final String fingerprint = (await repository.list()).single.identityFingerprint;
+    await tapKey(tester, const Key('peer-copy-0'));
+
+    expect(copied, fingerprint);
+    expect(find.text('Public fingerprint copied.'), findsOneWidget);
+    expect(find.byKey(const Key('peer-full-fingerprint-0')), findsNothing,
+        reason: 'copying does not reveal it on screen');
+  });
+
+  testWidgets('cancelling the reject dialog writes nothing', (tester) async {
+    final _RecordingStore store = _RecordingStore();
+    final G2dPeerBindingRepository repository =
+        await pumpScreen(tester, store: store);
+    final _Peer peer = await _makePeer(29);
+    await importText(tester, peer.binding.toBase64Url());
+    final int writes = store.saves;
+
+    await tapKey(tester, const Key('peer-reject-0'));
+    await answerDialog(tester, accept: false);
+
+    expect(store.saves, writes, reason: 'cancel is not a write');
+    final G2dPeerEntry stored = (await repository.list()).single;
+    expect(stored.state, G2dIdentityVerificationState.bindingVerified);
+    expect(textOf(tester, const Key('peer-state-0')), contains('Binding verified'));
+  });
+
+  testWidgets('cancelling the changed-identity dialog writes nothing',
+      (tester) async {
+    final _RecordingStore store = _RecordingStore();
+    final G2dPeerBindingRepository repository =
+        await pumpScreen(tester, store: store);
+    final _Peer first = await _makePeer(31);
+    final _Peer rotated = await _makePeer(31, exchangeBase: 53, generation: 2,
+        previous: first.binding);
+    await importText(tester, first.binding.toBase64Url());
+    await importText(tester, rotated.binding.toBase64Url());
+    final int writes = store.saves;
+
+    await tapKey(tester, const Key('peer-trust-changed-0'));
+    await answerDialog(tester, accept: false);
+
+    expect(store.saves, writes, reason: 'cancel is not a write');
+    final G2dPeerEntry stored = (await repository.list()).single;
+    expect(stored.state, G2dIdentityVerificationState.identityChanged);
+    expect(stored.observedBinding, isNotNull, reason: 'the change is still pending');
+    expect(textOf(tester, const Key('peer-state-0')), contains('Identity changed'));
+  });
+
+  testWidgets('the card shows generation and a device-recorded time',
+      (tester) async {
+    final G2dPeerBindingRepository repository = await pumpScreen(tester);
+    final _Peer peer = await _makePeer(37);
+    await importText(tester, peer.binding.toBase64Url());
+
+    expect(textOf(tester, const Key('peer-generation-0')), 'Binding generation 1');
+    final String recorded = textOf(tester, const Key('peer-recorded-at-0'));
+    expect(recorded, startsWith('Recorded time: '));
+    expect(recorded, contains('(device clock)'),
+        reason: 'a device clock is not an authority');
+    expect(find.byKey(const Key('peer-previous-0')), findsNothing,
+        reason: 'nothing has been displaced yet');
+
+    // After an accepted change the record names the displaced fingerprint.
+    final _Peer rotated = await _makePeer(37, exchangeBase: 41, generation: 2,
+        previous: peer.binding);
+    await importText(tester, rotated.binding.toBase64Url());
+    await tapKey(tester, const Key('peer-trust-changed-0'));
+    await answerDialog(tester, accept: true);
+
+    expect(textOf(tester, const Key('peer-generation-0')), 'Binding generation 2');
+    expect(find.byKey(const Key('peer-previous-0')), findsOneWidget);
+  });
 }
 
 class _FailingPeerStore implements G2dPeerBindingStore {
@@ -311,4 +440,27 @@ Future<_Peer> _makePeer(
   );
   expect(binding.ed25519PublicKey, identityPublic.bytes, reason: 'fixture sanity');
   return _Peer(binding: binding);
+}
+
+/// A store that keeps its peers and counts commits.
+class _RecordingStore implements G2dPeerBindingStore {
+  List<G2dPeerEntry> entries = <G2dPeerEntry>[];
+
+  int saves = 0;
+
+  @override
+  String get storeKind => 'recording';
+
+  @override
+  bool get isPersistent => true;
+
+  @override
+  Future<List<G2dPeerEntry>> load() async =>
+      List<G2dPeerEntry>.unmodifiable(entries);
+
+  @override
+  Future<void> save(List<G2dPeerEntry> peers) async {
+    saves += 1;
+    entries = <G2dPeerEntry>[...peers];
+  }
 }

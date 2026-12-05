@@ -25,6 +25,13 @@ enum G2dPeerImportStatus {
   /// Refused and not written: a valid signature over a broken chain is a substitution.
   rejectedSubstitution,
 
+  /// A binding for a peer this device has already rejected.
+  ///
+  /// Nothing was written. A rejection is terminal here: an import — even a genuine,
+  /// correctly chained rotation — cannot reopen the peer for review, so a refusal cannot
+  /// be undone by pasting text.
+  peerPreviouslyRejected,
+
   /// The peer store could not be read or written.
   rejectedStorage,
 }
@@ -172,6 +179,19 @@ class G2dInMemoryPeerBindingStore implements G2dPeerBindingStore {
 /// two public keys. It says nothing about who operates them, so nothing here is trusted
 /// on import: a new peer lands in [G2dIdentityVerificationState.bindingVerified] and a
 /// person must move it further.
+///
+/// Rejection is terminal in this layer. [reject] records a refusal, and every later
+/// import for that peer is answered with [G2dPeerImportStatus.peerPreviouslyRejected]
+/// and no write — otherwise anyone able to paste the peer's next binding could quietly
+/// turn a refusal back into a pending decision. There is deliberately no un-reject here;
+/// reconsidering a peer would be a separate, explicit workflow.
+///
+/// [G2dIdentityVerificationState.bindingInvalid] is the stored shape of that refusal.
+/// Inside a *peer* record it has exactly one producer — [reject] — because
+/// [importBinding] refuses an unverified binding instead of storing it, and the peer
+/// store requires the pinned binding of every record to verify before it loads. So a
+/// `bindingInvalid` peer record is evidence of a decision made on this device, not a
+/// verdict about a signature.
 class G2dPeerBindingRepository {
   G2dPeerBindingRepository({required this.store, int Function()? nowMillis})
       : _nowMillis = nowMillis ?? _systemMillis;
@@ -254,7 +274,14 @@ class G2dPeerBindingRepository {
         ),
       );
       peers.add(entry);
-      await store.save(peers);
+      try {
+        await store.save(peers);
+      } catch (error) {
+        return G2dPeerImportResult(
+          status: G2dPeerImportStatus.rejectedStorage,
+          reason: error.toString(),
+        );
+      }
       return G2dPeerImportResult(
         status: G2dPeerImportStatus.imported,
         entry: entry,
@@ -262,6 +289,15 @@ class G2dPeerBindingRepository {
     }
 
     final G2dPeerEntry existing = peers[index];
+    if (existing.state == G2dIdentityVerificationState.bindingInvalid) {
+      // Terminal: no write, no state change, and the same binding is not "a duplicate"
+      // either — it is a peer this device already refused once.
+      return G2dPeerImportResult(
+        status: G2dPeerImportStatus.peerPreviouslyRejected,
+        entry: existing,
+        reason: 'this peer was rejected on this device',
+      );
+    }
     final String pinnedExchange = await existing.binding.exchangeKeyFingerprint();
     if (pinnedExchange == exchangeFingerprint) {
       return G2dPeerImportResult(
@@ -292,7 +328,14 @@ class G2dPeerBindingRepository {
       ),
     );
     peers[index] = changed;
-    await store.save(peers);
+    try {
+      await store.save(peers);
+    } catch (error) {
+      return G2dPeerImportResult(
+        status: G2dPeerImportStatus.rejectedStorage,
+        reason: error.toString(),
+      );
+    }
     return G2dPeerImportResult(
       status: G2dPeerImportStatus.identityChanged,
       entry: changed,
@@ -340,6 +383,11 @@ class G2dPeerBindingRepository {
   Future<G2dPeerEntry> reject(String identityFingerprint) async {
     final (List<G2dPeerEntry> peers, int index) = await _require(identityFingerprint);
     final G2dPeerEntry entry = peers[index];
+    if (entry.state == G2dIdentityVerificationState.bindingInvalid) {
+      // Already rejected. Re-writing would move the recorded time of a decision that has
+      // not changed, and would be a storage write with nothing to say.
+      return entry;
+    }
     final G2dPeerEntry rejected = entry._with(
       record: G2dIdentityBindingRecord(
         identityFingerprint: entry.identityFingerprint,

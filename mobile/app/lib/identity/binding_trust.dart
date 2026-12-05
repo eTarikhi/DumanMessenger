@@ -16,6 +16,15 @@ import 'key_binding.dart';
 ///   it does not inherit an earlier acceptance.
 /// * [bindingInvalid] means the bytes did not verify. It is not a softer [unverified]: a
 ///   binding that fails its own signature must never be presented as merely unproven.
+///
+///   **Known limitation, deliberately not changed here:** the same value also carries a
+///   user's rejection of a peer, so a stored record cannot say which of the two happened
+///   in general. In a *peer* record it has one producer —
+///   `G2dPeerBindingRepository.reject` — because peer imports refuse an unverified
+///   binding rather than storing it, and the peer store refuses to load a record whose
+///   pinned binding does not verify. Splitting the vocabulary into a cryptographic
+///   verdict and a human decision is left to a separately approved change, because it
+///   would alter the names this record stores.
 enum G2dIdentityVerificationState {
   unverified,
   bindingVerified,

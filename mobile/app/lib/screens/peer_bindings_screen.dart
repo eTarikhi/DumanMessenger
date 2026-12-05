@@ -1,8 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../identity/binding_trust.dart';
+import '../identity/identity_models.dart';
 import '../identity/peer_binding_repository.dart';
 import '../identity/peer_binding_store.dart';
 import '../widgets/app_page_body.dart';
@@ -51,6 +53,10 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
   List<G2dPeerEntry>? _peers;
   String? _loadError;
   bool _busy = false;
+
+  /// Peers whose full fingerprint the person has asked to see. Keyed by fingerprint, so a
+  /// list reload does not silently reveal anything that was hidden before.
+  final Set<String> _revealed = <String>{};
 
   @override
   void initState() {
@@ -157,6 +163,140 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
     _say(message);
   }
 
+  void _toggleReveal(String fingerprint) {
+    setState(() {
+      if (!_revealed.remove(fingerprint)) {
+        _revealed.add(fingerprint);
+      }
+    });
+  }
+
+  /// Copies the **full** fingerprint, and only on request.
+  ///
+  /// A fingerprint is public material — it is the value a person compares out of band —
+  /// and it is the only peer value that ever reaches the clipboard. No key, no signature
+  /// and no binding text does.
+  Future<void> _copyFingerprint(String fingerprint) async {
+    await Clipboard.setData(ClipboardData(text: fingerprint));
+    if (!mounted) {
+      return;
+    }
+    _say('Public fingerprint copied.');
+  }
+
+  Future<void> _reject(G2dPeerEntry entry) async {
+    final bool confirmed = await _confirm(
+      title: 'Reject this peer?',
+      explanation: 'This device will treat the peer as rejected, and the pinned '
+          'fingerprint is kept as evidence. Rejection cannot be undone on this screen.',
+      fingerprint: entry.identityFingerprint,
+      confirmLabel: 'Reject',
+    );
+    if (!confirmed || !mounted) {
+      return;
+    }
+    await _decide(
+      () => _repository.reject(entry.identityFingerprint),
+      'Peer rejected. The pinned fingerprint is kept as evidence.',
+    );
+  }
+
+  Future<void> _trustChanged(G2dPeerEntry entry) async {
+    final bool confirmed = await _confirm(
+      title: 'Trust this changed identity?',
+      explanation: 'The pinned fingerprint will be replaced by the changed one. The '
+          'displaced fingerprint stays in the record.',
+      fingerprint: entry.identityFingerprint,
+      confirmLabel: 'Trust changed identity',
+    );
+    if (!confirmed || !mounted) {
+      return;
+    }
+    await _decide(
+      () => _repository.trustChangedIdentity(entry.identityFingerprint),
+      'Changed key accepted. The displaced fingerprint is kept in the record.',
+    );
+  }
+
+  /// Asks before an action that cannot be undone on this screen, showing the full
+  /// fingerprint the decision is about. A dismissed dialog is `false`, and the caller then
+  /// does nothing at all — no repository call, no write.
+  Future<bool> _confirm({
+    required String title,
+    required String explanation,
+    required String fingerprint,
+    required String confirmLabel,
+  }) async {
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) => AlertDialog(
+        title: Text(title),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(explanation),
+            const SizedBox(height: 12),
+            SelectableText(
+              G2dIdentityRecord.formatFingerprintForDisplay(fingerprint),
+              key: const Key('peer-dialog-fingerprint'),
+              style: Theme.of(dialogContext).textTheme.bodyMedium?.copyWith(
+                    fontFamily: 'monospace',
+                    letterSpacing: 0.4,
+                  ),
+            ),
+          ],
+        ),
+        actions: <Widget>[
+          TextButton(
+            key: const Key('peer-dialog-cancel'),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const Key('peer-dialog-confirm'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(confirmLabel),
+          ),
+        ],
+      ),
+    );
+    return confirmed ?? false;
+  }
+
+  /// What this record means, said without overclaiming.
+  ///
+  /// [G2dIdentityVerificationState.bindingInvalid] is one stored value with two possible
+  /// histories: a signature that failed somewhere else, or a refusal recorded here. In
+  /// this store only `reject()` writes it — `importBinding` refuses an unverified binding
+  /// instead of storing it, and the peer store will not load a record whose pinned
+  /// binding does not verify — so the crypto-invalid reading has no trace in a peer
+  /// record. The sentence therefore describes what this device did, without attributing
+  /// the decision to a person and without asserting anything about a signature.
+  static String _stateText(G2dPeerEntry entry) {
+    if (entry.state == G2dIdentityVerificationState.bindingInvalid) {
+      return 'Rejected on this device — not trusted. The pinned fingerprint is kept '
+          'as evidence.';
+    }
+    return entry.state.label;
+  }
+
+  /// The time this device recorded for the current state.
+  ///
+  /// It is the device's own clock, which can be wrong or can be changed, so the text says
+  /// so and no decision depends on it.
+  static String _recordedTimeText(G2dPeerEntry entry) {
+    final int? millis =
+        entry.record.acceptedAtMillis ?? entry.record.stateChangedAtMillis;
+    if (millis == null) {
+      return 'not recorded';
+    }
+    final DateTime time = DateTime.fromMillisecondsSinceEpoch(millis);
+    String two(int value) => value.toString().padLeft(2, '0');
+    return '${time.year}-${two(time.month)}-${two(time.day)} '
+        '${two(time.hour)}:${two(time.minute)} (device clock)';
+  }
+
   void _say(String message) {
     ScaffoldMessenger.of(context)
         .showSnackBar(SnackBar(content: Text(message)));
@@ -179,6 +319,8 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
         return 'The signature on that binding does not verify. Nothing was stored.';
       case G2dPeerImportStatus.rejectedSubstitution:
         return 'That key does not continue the pinned chain, so it was not stored.';
+      case G2dPeerImportStatus.peerPreviouslyRejected:
+        return 'This peer was rejected on this device. Nothing was imported.';
       case G2dPeerImportStatus.rejectedStorage:
         return 'Peer storage could not be read or written. Nothing was changed.';
     }
@@ -330,7 +472,7 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
               ),
               const SizedBox(height: 10),
               Text(
-                entry.state.label,
+                _stateText(entry),
                 key: Key('peer-state-$index'),
                 style: Theme.of(context).textTheme.bodyMedium,
               ),
@@ -343,7 +485,66 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ],
-              const SizedBox(height: 12),
+              const SizedBox(height: 10),
+              Text(
+                'Binding generation ${entry.binding.generation}',
+                key: Key('peer-generation-$index'),
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 2),
+              Text(
+                'Recorded time: ${_recordedTimeText(entry)}',
+                key: Key('peer-recorded-at-$index'),
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              if (entry.record.previousIdentityFingerprint != null) ...<Widget>[
+                const SizedBox(height: 2),
+                Text(
+                  'Displaced identity fingerprint (as recorded): '
+                  '${formatPeerFingerprintForDisplay(entry.record.previousIdentityFingerprint!)}',
+                  key: Key('peer-previous-$index'),
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+              const SizedBox(height: 8),
+              if (_revealed.contains(entry.identityFingerprint)) ...<Widget>[
+                SelectableText(
+                  G2dIdentityRecord.formatFingerprintForDisplay(
+                      entry.identityFingerprint),
+                  key: Key('peer-full-fingerprint-$index'),
+                  style: mono,
+                ),
+                const SizedBox(height: 4),
+              ],
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: <Widget>[
+                  TextButton.icon(
+                    key: Key('peer-reveal-$index'),
+                    onPressed: () => _toggleReveal(entry.identityFingerprint),
+                    icon: Icon(
+                      _revealed.contains(entry.identityFingerprint)
+                          ? Icons.visibility_off_outlined
+                          : Icons.visibility_outlined,
+                      size: 18,
+                    ),
+                    label: Text(
+                      _revealed.contains(entry.identityFingerprint)
+                          ? 'Hide full fingerprint'
+                          : 'Show full fingerprint',
+                    ),
+                  ),
+                  TextButton.icon(
+                    key: Key('peer-copy-$index'),
+                    onPressed: () =>
+                        unawaited(_copyFingerprint(entry.identityFingerprint)),
+                    icon: const Icon(Icons.copy_all_outlined, size: 18),
+                    label: const Text('Copy fingerprint'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -363,27 +564,14 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
                   if (entry.state == G2dIdentityVerificationState.identityChanged)
                     FilledButton.icon(
                       key: Key('peer-trust-changed-$index'),
-                      onPressed: _busy
-                          ? null
-                          : () => unawaited(_decide(
-                                () => _repository.trustChangedIdentity(
-                                    entry.identityFingerprint),
-                                'Changed key accepted. The displaced fingerprint is '
-                                    'kept in the record.',
-                              )),
+                      onPressed: _busy ? null : () => unawaited(_trustChanged(entry)),
                       icon: const Icon(Icons.swap_horiz, size: 18),
                       label: const Text('Trust changed identity'),
                     ),
                   if (entry.state != G2dIdentityVerificationState.bindingInvalid)
                     TextButton.icon(
                       key: Key('peer-reject-$index'),
-                      onPressed: _busy
-                          ? null
-                          : () => unawaited(_decide(
-                                () => _repository.reject(entry.identityFingerprint),
-                                'Peer rejected. The pinned fingerprint is kept as '
-                                    'evidence.',
-                              )),
+                      onPressed: _busy ? null : () => unawaited(_reject(entry)),
                       icon: const Icon(Icons.block, size: 18),
                       label: const Text('Reject'),
                     ),
