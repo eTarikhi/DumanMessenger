@@ -242,6 +242,15 @@ class G2dPeerBindingRepository {
         record: G2dIdentityBindingRecord(
           identityFingerprint: identityFingerprint,
           exchangeFingerprint: exchangeFingerprint,
+          // The state the signature earns, and the only one it earns. The record's
+          // default is `unverified`, meaning "nobody has checked anything"; this caller
+          // has just verified the signature, so leaving the default would both understate
+          // what happened and make `trust()` unreachable, since it accepts only a
+          // verified record. Note what it is *not*: `acceptedByUser` would require an
+          // acceptance time and a user reason, and no user has decided anything here.
+          state: G2dIdentityVerificationState.bindingVerified,
+          stateChangedAtMillis: _nowMillis(),
+          reason: 'binding_verified',
         ),
       );
       peers.add(entry);
