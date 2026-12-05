@@ -3,8 +3,8 @@ import 'package:duman_messenger/identity/identity_channel.dart';
 import 'package:duman_messenger/identity/identity_key_material.dart';
 import 'package:duman_messenger/identity/identity_runtime_controller.dart';
 import 'package:duman_messenger/identity/identity_service.dart';
-import 'package:duman_messenger/identity/identity_store.dart';
 import 'package:duman_messenger/identity/key_binding.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'identity_fake_platform.dart';
@@ -100,15 +100,29 @@ void main() {
 
   test('a damaged binding slot is a refusal, and is not overwritten', () async {
     final runtime = await existingInstall();
-    platform.storedBindings = '{"version":1,"binding":"not-a-binding"}';
+    const String damaged = '{"version":1,"binding":"not-a-binding"}';
+    platform.storedBindings = damaged;
+    final int before = platform.bindingSaveCount;
 
     expect(await runtime.ensureKeyBinding(), isNull);
-    expect(runtime.lastKeyBindingOutcome, G2dKeyBindingInitOutcome.storeUnavailable);
+
+    // The slot answered — it read fine and held something that is not a binding. That is
+    // a refusal to trust the contents, not an unreadable store, and the two are kept
+    // apart so a caller can tell "the Keystore is gone" from "these bytes are wrong".
+    expect(runtime.lastKeyBindingOutcome, G2dKeyBindingInitOutcome.refused);
     expect(runtime.lastKeyBindingStage, 'bindings slot');
-    expect(platform.storedBindings, '{"version":1,"binding":"not-a-binding"}');
+    expect(runtime.lastKeyBindingError, contains('could not be read'));
+    expect(platform.bindingSaveCount, before, reason: 'nothing may be written over it');
+    expect(platform.storedBindings, damaged);
   });
 
   test('the startup sequence in main reaches the binding step', () async {
+    // The state main meets on a second launch: an identity and its key material are
+    // already stored. The previous version of this test forgot the fixture entirely and
+    // therefore asserted against an installation that had no identity at all.
+    final G2dAndroidIdentityRuntime fixture = await existingInstall();
+    expect(await fixture.keyMaterialStore.load(), isNotNull);
+
     // Exactly what main.dart does after the first frame, in the same order.
     final controller = G2dIdentityRuntimeController(
       supportedPlatform: true,
@@ -121,13 +135,54 @@ void main() {
     await controller.reload();
     expect(controller.snapshot, isA<G2dIdentityActive>());
 
-    // Model the handset: an identity whose bindings slot was never written.
-    platform.storedBindings = null;
     final G2dKeyBinding? binding = await controller.ensureKeyBinding();
 
     expect(binding, isNotNull);
     expect(controller.lastBindingOutcome, G2dKeyBindingInitOutcome.bound);
     expect(controller.lastBindingError, isNull);
     expect(platform.storedBindings, isNotNull);
+    expect(controller.snapshot, isA<G2dIdentityActive>(),
+        reason: 'issuing a binding must not disturb the identity');
+  });
+
+  test('a failing identity read does not stop the binding step from reporting',
+      () async {
+    final G2dAndroidIdentityRuntime fixture = await existingInstall();
+    expect(await fixture.keyMaterialStore.load(), isNotNull);
+    // The record can no longer be read: encrypted data, unusable wrapping key.
+    platform.persistentLoadFailure = PlatformException(
+      code: 'auth_failed',
+      message: 'simulated authentication failure',
+    );
+
+    final controller = G2dIdentityRuntimeController(
+      supportedPlatform: true,
+      runtimeFactory: () => G2dAndroidIdentityRuntime.initialize(
+        channel: G2dIdentityChannel(),
+      ),
+    );
+    await controller.ensureInitialized();
+    // main guards the read and discards whatever it throws; the read here reports a
+    // corrupt snapshot rather than throwing, which is the state a device reaches when
+    // its wrapping key is gone. Either way the binding step must still run.
+    Object? readError;
+    try {
+      await controller.reload();
+    } catch (error) {
+      readError = error;
+    }
+    expect(
+      readError != null || controller.snapshot is G2dIdentityCorrupt,
+      isTrue,
+      reason: 'fixture: the identity must not read as healthy',
+    );
+    expect(controller.snapshot, isNot(isA<G2dIdentityActive>()));
+
+    expect(await controller.ensureKeyBinding(), isNull);
+    expect(controller.lastBindingOutcome, G2dKeyBindingInitOutcome.storeUnavailable,
+        reason: 'the binding step ran and said which step failed');
+    expect(controller.lastBindingError, isNotNull);
+    // Nothing was written over records this runtime could not read.
+    expect(platform.bindingSaveCount, 1, reason: 'only the creation write happened');
   });
 }

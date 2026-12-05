@@ -43,10 +43,14 @@ enum G2dKeyBindingInitOutcome {
   /// An active identity exists but its key material does not. Nothing may be signed.
   noKeyMaterial,
 
-  /// The record, the key material or the binding slot could not be read or written.
+  /// The identity record, the key material or the binding slot could not be read or
+  /// written at all — a missing Keystore key, an IO failure, a channel that does not
+  /// implement the method. The remedy is about the device or the build.
   storeUnavailable,
 
-  /// The slot holds a binding that does not match these keys. Never overwritten.
+  /// The slot answered and its contents are not a binding for these keys: a damaged
+  /// document, a signature by another identity, or a different exchange key. Never
+  /// overwritten and never re-issued. The remedy is a decision by the owner, not code.
   refused,
 
   /// A binding verified (issued now or found already stored).
@@ -257,7 +261,7 @@ class G2dAndroidIdentityRuntime {
 
     final G2dIdentitySnapshot snapshot;
     try {
-      snapshot = await this.service.load();
+      snapshot = await service.load();
     } on G2dIdentityStoreCorrupt catch (error) {
       _recordBinding(G2dKeyBindingInitOutcome.storeUnavailable, 'identity record',
           error.reason);
@@ -266,9 +270,22 @@ class G2dAndroidIdentityRuntime {
       _recordBinding(G2dKeyBindingInitOutcome.failed, 'identity record', error.toString());
       return null;
     }
+    if (snapshot is G2dIdentityCorrupt) {
+      // The service reports an unreadable record as a snapshot rather than an exception,
+      // so this branch is the one a device with a damaged identity actually takes — and
+      // it is not the same state as "no identity yet".
+      _recordBinding(G2dKeyBindingInitOutcome.storeUnavailable, 'identity record',
+          snapshot.reason);
+      return null;
+    }
+    if (snapshot is G2dIdentityStorageUnavailable) {
+      _recordBinding(G2dKeyBindingInitOutcome.storeUnavailable, 'identity record',
+          snapshot.reason);
+      return null;
+    }
     if (snapshot is! G2dIdentityActive) {
-      // Absent, corrupt, revoked or rotation-pending: there are no active keys to bind,
-      // and this is not a failure to bind them.
+      // Absent, revoked or rotation-pending: there are no active keys to bind, and this
+      // is not a failure to bind them.
       _recordBinding(G2dKeyBindingInitOutcome.noActiveIdentity, 'identity record',
           snapshot.runtimeType.toString());
       return null;
