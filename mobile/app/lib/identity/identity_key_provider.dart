@@ -109,12 +109,23 @@ class G2dIdentityKeyProvider {
   ///
   /// The domain prefix is what stops this value from being a bare public-key
   /// hash that could be confused with any other SHA-256 of a key in the system.
-  Future<String> fingerprint(G2dIdentityKeyMaterial material) async {
+  Future<String> fingerprint(G2dIdentityKeyMaterial material) async =>
+      fingerprintOfPublicKey(material.ed25519PublicKey);
+
+  /// The same rule over a bare public key, for an identity this device does not hold.
+  ///
+  /// A peer's fingerprint must be computed exactly as this device's own is, or two
+  /// screens would show two different names for one identity. There is one hash and one
+  /// domain; [fingerprint] delegates here rather than repeating either.
+  static Future<String> fingerprintOfPublicKey(List<int> ed25519PublicKey) async {
+    if (ed25519PublicKey.length != G2dIdentityKeyMaterial.keyLength) {
+      throw const FormatException('An identity public key is 32 bytes.');
+    }
     final List<int> domain = utf8.encode(fingerprintDomain);
-    final Uint8List input = Uint8List(domain.length + material.ed25519PublicKey.length)
+    final Uint8List input = Uint8List(domain.length + ed25519PublicKey.length)
       ..setRange(0, domain.length, domain)
-      ..setRange(domain.length, domain.length + material.ed25519PublicKey.length,
-          material.ed25519PublicKey);
+      ..setRange(domain.length, domain.length + ed25519PublicKey.length,
+          ed25519PublicKey);
     final Hash hash = await _sha256.hash(input);
     return hash.bytes
         .map((int byte) => byte.toRadixString(16).padLeft(2, '0'))
