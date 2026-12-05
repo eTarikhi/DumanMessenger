@@ -32,13 +32,6 @@ void main() {
     return repository;
   }
 
-  Future<void> importText(WidgetTester tester, String text) async {
-    await tester.ensureVisible(find.byKey(const Key('peer-import-field')));
-    await tester.pumpAndSettle();
-    await tester.enterText(find.byKey(const Key('peer-import-field')), text);
-    await tapKey(tester, const Key('peer-import-action'));
-  }
-
   Future<void> tapKey(WidgetTester tester, Key key) async {
     // A snackbar from the previous action can sit over the button being tapped, and a
     // hit test that lands on it would make the test lie about what it pressed. Let it
@@ -50,6 +43,13 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(finder);
     await tester.pumpAndSettle();
+  }
+
+  Future<void> importText(WidgetTester tester, String text) async {
+    await tester.ensureVisible(find.byKey(const Key('peer-import-field')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('peer-import-field')), text);
+    await tapKey(tester, const Key('peer-import-action'));
   }
 
   String textOf(WidgetTester tester, Key key) =>
