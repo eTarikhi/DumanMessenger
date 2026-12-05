@@ -31,12 +31,13 @@ void main() {
       await identityRuntime.ensureInitialized();
       try {
         await identityRuntime.reload();
-        // The identity's signed key binding is issued (or re-checked) here, not in a
-        // widget: it needs the private keys, which never leave the identity layer.
-        await identityRuntime.ensureKeyBinding();
       } catch (_) {
         // The controller records this; nothing to add here.
       }
+      // Outside the guard above on purpose: a failed identity *read* must not stop the
+      // binding step from running and reporting why it could not proceed. This call
+      // never throws — it records an outcome, a stage and a reason, and logs one line.
+      await identityRuntime.ensureKeyBinding();
     }());
   });
 

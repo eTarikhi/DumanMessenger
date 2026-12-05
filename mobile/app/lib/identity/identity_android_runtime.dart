@@ -25,6 +25,37 @@ import 'key_binding_store.dart';
 import 'identity_store.dart';
 
 /// The Android identity stack, assembled from measured facts.
+/// What happened when the runtime tried to issue or re-check this device's binding.
+///
+/// Every value is a state the app can name, print and test. `null` was the previous
+/// answer to all of them, which is how "absent directory on the handset" survived three
+/// launches without a single diagnostic line.
+enum G2dKeyBindingInitOutcome {
+  /// [G2dAndroidIdentityRuntime.ensureKeyBinding] has not run yet.
+  notAttempted,
+
+  /// The runtime was assembled without a binding service. A wiring defect.
+  notConfigured,
+
+  /// No active identity is stored, so there is nothing to bind.
+  noActiveIdentity,
+
+  /// An active identity exists but its key material does not. Nothing may be signed.
+  noKeyMaterial,
+
+  /// The record, the key material or the binding slot could not be read or written.
+  storeUnavailable,
+
+  /// The slot holds a binding that does not match these keys. Never overwritten.
+  refused,
+
+  /// A binding verified (issued now or found already stored).
+  bound,
+
+  /// Something the code does not recognise. Reported, never silently dropped.
+  failed,
+}
+
 class G2dAndroidIdentityRuntime {
   G2dAndroidIdentityRuntime._({
     required this.evidence,
@@ -122,6 +153,11 @@ class G2dAndroidIdentityRuntime {
 
   /// Why the binding could not be issued, when it could not.
   ///
+  /// [lastKeyBindingOutcome] is the machine-readable half of the same fact. The device
+  /// that reported "no `files/bindings` after repeated launches" could not distinguish
+  /// "no identity" from "no key material" from "the channel said notImplemented",
+  /// because every one of those returned `null` from a function nobody logged.
+  ///
   /// A binding failure never fails identity creation: the keys are already generated and
   /// the record already points at them, so failing at that point would invite a rollback
   /// that deletes keys. It is recorded here instead of being swallowed.
@@ -212,19 +248,68 @@ class G2dAndroidIdentityRuntime {
   Future<G2dKeyBinding?> ensureKeyBinding() async {
     final bindingService = bindings;
     if (bindingService == null) {
+      // A runtime assembled without a binding service is a wiring defect, not a state.
+      // Say so instead of reporting the same silence as "no identity yet".
+      _recordBinding(G2dKeyBindingInitOutcome.notConfigured, 'constructor',
+          'no binding service was assembled for this runtime');
       return null;
     }
-    final snapshot = await this.service.load();
+
+    final G2dIdentitySnapshot snapshot;
+    try {
+      snapshot = await this.service.load();
+    } on G2dIdentityStoreCorrupt catch (error) {
+      _recordBinding(G2dKeyBindingInitOutcome.storeUnavailable, 'identity record',
+          error.reason);
+      return null;
+    } catch (error) {
+      _recordBinding(G2dKeyBindingInitOutcome.failed, 'identity record', error.toString());
+      return null;
+    }
     if (snapshot is! G2dIdentityActive) {
+      // Absent, corrupt, revoked or rotation-pending: there are no active keys to bind,
+      // and this is not a failure to bind them.
+      _recordBinding(G2dKeyBindingInitOutcome.noActiveIdentity, 'identity record',
+          snapshot.runtimeType.toString());
       return null;
     }
-    final material = await keyMaterialStore.load();
+
+    final G2dIdentityKeyMaterial? material;
+    try {
+      material = await keyMaterialStore.load();
+    } on G2dIdentityStoreCorrupt catch (error) {
+      _recordBinding(G2dKeyBindingInitOutcome.storeUnavailable, 'key material',
+          error.reason);
+      return null;
+    } catch (error) {
+      _recordBinding(G2dKeyBindingInitOutcome.failed, 'key material', error.toString());
+      return null;
+    }
     if (material == null) {
-      lastKeyBindingError = 'no stored key material to bind';
+      // The state the previous milestone could not report: an active record with no
+      // stored keys. Nothing can be signed, and nothing may be invented to sign with.
+      _recordBinding(G2dKeyBindingInitOutcome.noKeyMaterial, 'key material',
+          'the identity record exists but no key material is stored');
       return null;
     }
+
     await _issueKeyBinding(material);
     return lastKeyBinding;
+  }
+
+  /// What the last [ensureKeyBinding] concluded, and at which step.
+  G2dKeyBindingInitOutcome lastKeyBindingOutcome = G2dKeyBindingInitOutcome.notAttempted;
+
+  /// The step that produced [lastKeyBindingOutcome]. A stage name, never a key.
+  String? lastKeyBindingStage;
+
+  void _recordBinding(G2dKeyBindingInitOutcome outcome, String stage, String? reason) {
+    lastKeyBindingOutcome = outcome;
+    lastKeyBindingStage = stage;
+    lastKeyBindingError = reason;
+    if (outcome != G2dKeyBindingInitOutcome.bound) {
+      lastKeyBinding = null;
+    }
   }
 
   Future<void> _issueKeyBinding(G2dIdentityKeyMaterial material) async {
@@ -234,13 +319,17 @@ class G2dAndroidIdentityRuntime {
     }
     try {
       lastKeyBinding = await bindingService.ensureBound(material);
-      lastKeyBindingError = null;
+      _recordBinding(G2dKeyBindingInitOutcome.bound, 'bindings slot', null);
     } on G2dIdentityBindingException catch (error) {
-      lastKeyBinding = null;
-      lastKeyBindingError = error.message;
+      // Stored bytes that do not match these keys, or a write that did not read back.
+      _recordBinding(G2dKeyBindingInitOutcome.refused, 'bindings slot', error.message);
+    } on G2dIdentityStoreUnavailable catch (error) {
+      // The slot itself is missing or unusable — including a channel that does not
+      // implement these methods at all, which arrives here and used to vanish.
+      _recordBinding(G2dKeyBindingInitOutcome.storeUnavailable, 'bindings slot',
+          error.reason);
     } catch (error) {
-      lastKeyBinding = null;
-      lastKeyBindingError = error.toString();
+      _recordBinding(G2dKeyBindingInitOutcome.failed, 'bindings slot', error.toString());
     }
   }
 

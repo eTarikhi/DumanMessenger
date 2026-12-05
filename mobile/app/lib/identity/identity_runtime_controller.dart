@@ -178,18 +178,39 @@ class G2dIdentityRuntimeController extends ChangeNotifier {
     }
     try {
       final binding = await runtime.ensureKeyBinding();
+      lastBindingOutcome = runtime.lastKeyBindingOutcome;
       lastBindingError = binding == null ? runtime.lastKeyBindingError : null;
+      _logBinding(runtime);
       notifyListeners();
       return binding;
     } catch (error) {
+      lastBindingOutcome = G2dKeyBindingInitOutcome.failed;
       lastBindingError = error.toString();
+      _logBinding(runtime);
       notifyListeners();
       return null;
     }
   }
 
+  /// What the last binding attempt concluded, or `notAttempted`.
+  G2dKeyBindingInitOutcome lastBindingOutcome = G2dKeyBindingInitOutcome.notAttempted;
+
   /// Why the key binding could not be issued, if it could not.
   String? lastBindingError;
+
+  /// One line on startup, naming a state and a stage.
+  ///
+  /// Deliberately carries no key, no fingerprint, no signature and no message text: the
+  /// question this answers is "which step did not happen", and a fingerprint would be a
+  /// comparison value leaked into a log for no reason.
+  void _logBinding(G2dAndroidIdentityRuntime runtime) {
+    final String stage = runtime.lastKeyBindingStage ?? '-';
+    final String? reason = lastBindingError;
+    debugPrint(
+      '[G2dBinding] outcome=${lastBindingOutcome.name} stage=$stage'
+      '${reason == null ? '' : ' reason=${reason.length > 200 ? '${reason.substring(0, 200)}…' : reason}'}',
+    );
+  }
 
   /// Discards an identity this device cannot decrypt. The only destructive path,
   /// and it exists because the service says the stored bytes are unusable.
