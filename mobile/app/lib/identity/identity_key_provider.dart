@@ -53,7 +53,7 @@ class G2dIdentityKeyProvider {
     X25519? x25519,
   })  : _random = random ?? Random.secure(),
         _ed25519 = ed25519 ?? Ed25519(),
-        _x25519 = x25519 ?? X25519(),
+        _x25519 = x25519 ?? X25519();
 
   /// Provider name recorded in the identity record's key handle.
   ///
