@@ -216,9 +216,10 @@ void main() {
     expect(find.text('That text is not a binding. Nothing was stored.'),
         findsOneWidget);
 
+    // Whitespace is not malformed text: it is nothing to import, and says so.
     await importText(tester, '   ');
-    expect(find.text('That text is not a binding. Nothing was stored.'),
-        findsOneWidget);
+    expect(find.text('Paste a binding first. Nothing was imported.'), findsOneWidget);
+    expect(find.text('That text is not a binding. Nothing was stored.'), findsNothing);
 
     expect(await repository.list(), isEmpty);
     expect(find.byKey(const Key('peer-empty')), findsOneWidget);
@@ -389,6 +390,70 @@ void main() {
         G2dIdentityVerificationState.acceptedByUser,
         reason: 'the accepted change is what the card is describing');
   });
+
+  testWidgets('an empty field is reported as empty, not as bad text', (tester) async {
+    final _RecordingStore store = _RecordingStore();
+    final G2dPeerBindingRepository repository =
+        await pumpScreen(tester, store: store);
+    final int loads = store.loads;
+    final int saves = store.saves;
+
+    await tapKey(tester, const Key('peer-import-action'));
+
+    expect(find.text('Paste a binding first. Nothing was imported.'), findsOneWidget);
+    expect(find.text('That text is not a binding. Nothing was stored.'), findsNothing);
+    expect(store.loads, loads, reason: 'the repository is not entered at all');
+    expect(store.saves, saves, reason: 'nothing is written');
+    expect(await repository.list(), isEmpty);
+  });
+
+  testWidgets('a successful import keeps the text in the field', (tester) async {
+    await pumpScreen(tester);
+    final _Peer peer = await _makePeer(41);
+    final String text = peer.binding.toBase64Url();
+    await importText(tester, text);
+
+    expect(find.text('Binding imported: the signature verifies. It is not trusted.'),
+        findsOneWidget);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const Key('peer-import-field')))
+          .controller!
+          .text,
+      text,
+      reason: 'the imported text stays, so it can be submitted again deliberately',
+    );
+  });
+
+  testWidgets('the retained text answers with the rejection, not a parse failure',
+      (tester) async {
+    final _RecordingStore store = _RecordingStore();
+    final G2dPeerBindingRepository repository =
+        await pumpScreen(tester, store: store);
+    final _Peer peer = await _makePeer(43);
+    await importText(tester, peer.binding.toBase64Url());
+    await tapKey(tester, const Key('peer-reject-0'));
+    await answerDialog(tester, accept: true);
+
+    final G2dPeerEntry rejected = (await repository.list()).single;
+    final int saves = store.saves;
+
+    // No pasting and no typing: the field still holds the binding that was imported.
+    await tapKey(tester, const Key('peer-import-action'));
+
+    expect(
+      find.text('This peer was rejected on this device. Nothing was imported.'),
+      findsOneWidget,
+    );
+    expect(find.text('That text is not a binding. Nothing was stored.'), findsNothing);
+    expect(store.saves, saves, reason: 'a refusal writes nothing');
+
+    final G2dPeerEntry after = (await repository.list()).single;
+    expect(after.state, G2dIdentityVerificationState.bindingInvalid);
+    expect(after.binding.toBytes(), rejected.binding.toBytes());
+    expect(after.binding.toBytes(), peer.binding.toBytes());
+    expect(after.isTrusted, isFalse);
+  });
 }
 
 class _FailingPeerStore implements G2dPeerBindingStore {
@@ -451,6 +516,10 @@ class _RecordingStore implements G2dPeerBindingStore {
 
   int saves = 0;
 
+  /// Reads are counted as well: an import starts with a load, so an unchanged count is
+  /// evidence that the repository was never entered.
+  int loads = 0;
+
   @override
   String get storeKind => 'recording';
 
@@ -458,8 +527,10 @@ class _RecordingStore implements G2dPeerBindingStore {
   bool get isPersistent => true;
 
   @override
-  Future<List<G2dPeerEntry>> load() async =>
-      List<G2dPeerEntry>.unmodifiable(entries);
+  Future<List<G2dPeerEntry>> load() async {
+    loads += 1;
+    return List<G2dPeerEntry>.unmodifiable(entries);
+  }
 
   @override
   Future<void> save(List<G2dPeerEntry> peers) async {

@@ -105,6 +105,13 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
     if (_busy) {
       return;
     }
+    // Nothing to import is not the same as text that failed to parse, and saying so is
+    // the difference between a person knowing what happened and guessing. Checked before
+    // the repository is touched at all: an empty submit is not a storage event.
+    if (_controller.text.trim().isEmpty) {
+      _say('Paste a binding first. Nothing was imported.');
+      return;
+    }
     setState(() => _busy = true);
 
     G2dPeerImportResult? result;
@@ -125,9 +132,10 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
       _say('Nothing was imported.');
       return;
     }
-    if (result.isStored) {
-      _controller.clear();
-    }
+    // The field keeps whatever was imported. Clearing it made the next Import tap submit
+    // an empty string, which then read as a malformed binding — and after a rejection the
+    // same text is exactly what a person wants to re-submit, because the repository is the
+    // thing that answers "already rejected".
     _say(_messageFor(result.status));
   }
 
