@@ -44,9 +44,12 @@ void main() {
       reason: 'an unverified record cannot be accepted',
     );
 
+    // A record only reaches `bindingVerified` because something verified the signature;
+    // the constructor's default is `unverified`, so the fixture has to say which it is.
     final G2dIdentityBindingRecord verified = G2dIdentityBindingRecord(
       identityFingerprint: identityA,
       exchangeFingerprint: await binding.exchangeKeyFingerprint(),
+      state: G2dIdentityVerificationState.bindingVerified,
     );
     expect(
       await G2dIdentityBindingEvaluator.evaluate(
@@ -92,6 +95,7 @@ void main() {
     final G2dIdentityBindingRecord accepted = G2dIdentityBindingRecord(
       identityFingerprint: identityA,
       exchangeFingerprint: await keys.binding.exchangeKeyFingerprint(),
+      state: G2dIdentityVerificationState.bindingVerified,
     ).accept(atMillis: 4321);
 
     expect(
@@ -109,6 +113,7 @@ void main() {
     final G2dIdentityBindingRecord accepted = G2dIdentityBindingRecord(
       identityFingerprint: identityA,
       exchangeFingerprint: await keys.binding.exchangeKeyFingerprint(),
+      state: G2dIdentityVerificationState.bindingVerified,
     ).accept(atMillis: 2000);
 
     expect(
@@ -140,6 +145,7 @@ void main() {
     final G2dIdentityBindingRecord accepted = G2dIdentityBindingRecord(
       identityFingerprint: identityA,
       exchangeFingerprint: await other.binding.exchangeKeyFingerprint(),
+      state: G2dIdentityVerificationState.bindingVerified,
     ).accept(atMillis: 1500);
 
     expect(
@@ -179,6 +185,7 @@ void main() {
     final G2dIdentityBindingRecord accepted = G2dIdentityBindingRecord(
       identityFingerprint: identityA,
       exchangeFingerprint: await keys.binding.exchangeKeyFingerprint(),
+      state: G2dIdentityVerificationState.bindingVerified,
     ).accept(atMillis: 7777);
 
     final G2dIdentityBindingRecord decoded =

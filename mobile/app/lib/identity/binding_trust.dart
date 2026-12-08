@@ -230,7 +230,11 @@ class G2dIdentityBindingRecord {
     }
     return _copy(
       state: G2dIdentityVerificationState.acceptedByUser,
-      previousIdentityFingerprint: identityFingerprint,
+      // An identity this record already displaced stays the recorded one: accepting the
+      // change must not rewrite the history that brought the record here. A record that
+      // never displaced one — the rotation case, where the identity did not change —
+      // records the identity being accepted, which is what every earlier build wrote.
+      previousIdentityFingerprint: previousIdentityFingerprint ?? identityFingerprint,
       acceptedAtMillis: atMillis,
       stateChangedAtMillis: atMillis,
       reason: reasonUserAcceptedIdentityChange,
