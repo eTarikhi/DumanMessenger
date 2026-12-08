@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -54,8 +53,8 @@ class G2cLinkFrame {
     required this.role,
     required this.type,
     required this.counter,
-    required Uint8List payload,
-  }) : _payload = payload;
+    required this._payload,
+  });
 
   final G2cFrameRole role;
   final int type;

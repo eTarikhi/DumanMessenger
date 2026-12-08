@@ -50,7 +50,33 @@ void main() {
     expect(status.lastReceivedFrame!.role, 'server');
     expect(status.lastReceivedFrame!.type, 1);
     expect(status.lastReceivedFrame!.payloadBytes, 5);
-    expect(status.lastReceivedFrame!.payloadPreview, '68656c6c6f');
+    // Privacy: the preview field is a fixed non-disclosure marker, never the payload.
+    expect(
+      status.lastReceivedFrame!.payloadPreview,
+      G2cReceivedFrame.previewWithheld,
+    );
+  });
+
+  test('never exposes payload bytes through the received-frame status fields', () {
+    // A pre-hardening (or hostile) bridge value must not be surfaced as payload data.
+    final status = G2cBleStatus.fromMap(_map(<Object?, Object?>{
+      'transportOutcome': 'received',
+      'receivedFrameCount': 1,
+      'lastReceivedFrameRole': 'client',
+      'lastReceivedFrameType': 9,
+      'lastReceivedFrameBytes': 6,
+      'lastReceivedFramePreview': 'deadbeefcafe',
+    }));
+
+    final frame = status.lastReceivedFrame!;
+    // Parser compatibility: the String field is still accepted and metadata is intact.
+    expect(frame.role, 'client');
+    expect(frame.type, 9);
+    expect(frame.payloadBytes, 6);
+    // Privacy: no representation of the payload is exposed, not even the raw value.
+    expect(frame.payloadPreview, 'withheld');
+    expect(frame.payloadPreview, isNot(contains('dead')));
+    expect(G2cReceivedFrame.previewWithheld, 'withheld');
   });
 
   test('defaults transport diagnostics to none when the native fields are absent', () {

@@ -1,5 +1,4 @@
 import 'dart:math';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 
@@ -123,8 +122,16 @@ class G2dLinkSession extends ChangeNotifier {
   G2dLinkSessionSnapshot _snapshot = const G2dLinkSessionSnapshot.idle();
   int? _lastFrameCounter;
   bool _disposed = false;
+  bool _backgrounded = false;
 
   G2dLinkSessionSnapshot get snapshot => _snapshot;
+
+  /// True between [onLifecyclePaused] and [onLifecycleResumed].
+  ///
+  /// While the app is not in the foreground, transport facts are stale by definition:
+  /// native tore the roles down on pause, so anything that still arrives describes a
+  /// link that no longer exists.
+  bool get isBackgrounded => _backgrounded;
 
   /// Always false; kept explicit so a caller cannot imply otherwise.
   bool get authenticated => false;
@@ -138,6 +145,10 @@ class G2dLinkSession extends ChangeNotifier {
       _fail('native_authentication_claim');
       return;
     }
+    // Foreground-only policy: a status fact that reaches Dart while the app is
+    // backgrounded describes a torn-down link. It is discarded, never allowed to
+    // reopen or advance the closed record, and never triggers a reconnect.
+    if (_backgrounded) return;
     switch (status.state) {
       case G2cLinkState.discovered:
         // A candidate reference is not a session event.
@@ -180,6 +191,8 @@ class G2dLinkSession extends ChangeNotifier {
   /// per-connection counter are retained.
   void onFrame(G2cLinkFrame frame) {
     if (_disposed) return;
+    // A frame cannot legitimately arrive while the app is backgrounded.
+    if (_backgrounded) return;
     if (!_snapshot.isActive) {
       // A closed or failed session keeps its final record: a late frame from a
       // torn-down connection must not resurrect or rewrite it.
@@ -210,12 +223,15 @@ class G2dLinkSession extends ChangeNotifier {
   /// pipe that cannot be trusted to be complete.
   void onFrameError(Object error) {
     if (_disposed) return;
+    // Same stale-event rule as [onStatus]: a paused app has no live frame pipe.
+    if (_backgrounded) return;
     _fail(error is G2cFrameChannelException ? error.code : 'frame_channel_error');
   }
 
   /// Counts a locally queued test frame. This is not delivery evidence.
   void noteFrameSent() {
     if (_disposed) return;
+    if (_backgrounded) return;
     if (!_snapshot.isActive || _snapshot.state == G2dLinkSessionState.connecting) {
       return;
     }
@@ -227,14 +243,19 @@ class G2dLinkSession extends ChangeNotifier {
   /// Foreground-only BLE policy: leaving the foreground ends the session.
   void onLifecyclePaused() {
     if (_disposed) return;
+    _backgrounded = true;
     _teardown('foreground_required');
   }
 
   /// Returning to the foreground opens a fresh observation window: the previous
   /// session record is dropped so a ready link cannot resurrect its identifier or
   /// its counters. Failures are kept visible until a new connection starts.
+  ///
+  /// No connection is attempted here. A new session requires a new legitimate
+  /// transport lifecycle event, so resuming never reconnects on its own.
   void onLifecycleResumed() {
     if (_disposed) return;
+    _backgrounded = false;
     if (_snapshot.state != G2dLinkSessionState.closed) return;
     _lastFrameCounter = null;
     _publish(const G2dLinkSessionSnapshot.idle());

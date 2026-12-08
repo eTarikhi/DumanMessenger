@@ -9,6 +9,8 @@ import android.net.Uri
 import android.provider.Settings
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -26,8 +28,14 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
         const val FRAME_CHANNEL = "com.dumanmessenger/g2c/frames"
         private const val PERMISSION_REQUEST_CODE = 7253
 
-        /** Bounded hex preview only; a received test payload is never forwarded anywhere. */
-        private const val RECEIVED_PREVIEW_BYTES = 32
+        /**
+         * Status-map marker for a received frame. It is a constant: payload content is never
+         * derived, encoded, truncated or retained for the status map or the diagnostics log.
+         */
+        private const val PREVIEW_WITHHELD = "withheld"
+
+        /** Hard cap on frames waiting for platform-thread delivery. */
+        private const val MAX_QUEUED_FRAMES = 16
         private const val MAX_DIAGNOSTICS = 24
         private const val ROLE_CLIENT = "client"
         private const val ROLE_SERVER = "server"
@@ -56,25 +64,52 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
     private var permissionShouldShowRationale = false
     private var lastPermissionNames: List<String> = emptyList()
     private var activityResumed = false
+    @Volatile
     private var sink: EventChannel.EventSink? = null
 
-    // Scope A: inbound frames only, delivered as typed events. There is no queue: with
-    // no Dart listener attached a frame is dropped, exactly like the status preview.
+    /** The platform thread is the only thread that may feed either EventSink. */
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** Guards received-frame bookkeeping, the diagnostics ring and status snapshots. */
+    private val stateLock = Any()
+
+    // Scope A: inbound frames only, delivered as typed events. BLE callback threads enqueue
+    // here and the platform thread drains in order; nothing is retained past delivery.
+    @Volatile
     private var frameSink: EventChannel.EventSink? = null
 
-    // Per-connection ordering/diagnostics counter. It is NOT replay protection.
+    // Per-connection ordering/diagnostics counter. Assigned only by the ordered drain, never
+    // independently on competing callback threads. It is NOT replay protection.
     private var frameSequence = 0
+
+    /** Strictly bounded FIFO; at most one drain task is posted at a time. */
+    private val framePipe = G2cFramePipe(
+        capacity = MAX_QUEUED_FRAMES,
+        post = { task -> mainHandler.post(task) },
+        onBatch = { batch -> deliverFrameBatch(batch) },
+        onOverflow = { onFramePipeOverflow() },
+    )
+
+    /** Coalesced status publishing; every status EventSink call happens on the platform thread. */
+    private val statusPublisher = G2cStatusPublisher(
+        isPlatformThread = { onPlatformThread() },
+        post = { task -> mainHandler.post(task) },
+        publish = { publishStatusNow() },
+    )
 
     /** Dedicated stream handler: a shared handler would overwrite the status sink. */
     private val frameHandler = object : EventChannel.StreamHandler {
         override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
             frameSink = events
+            // A new listener starts a fresh pipe and a fresh counter series, so a resumed
+            // screen never continues the numbering of a torn-down session.
+            framePipe.reset()
             frameSequence = 0
         }
 
         override fun onCancel(arguments: Any?) {
             frameSink = null
-            frameSequence = 0
+            framePipe.reset()
         }
     }
 
@@ -129,11 +164,13 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
             "stopServer" -> {
                 server?.stop()
                 server = null
+                invalidateSessions()
+                framePipe.reset()
                 status = G2cLinkSnapshot(G2cLinkState.DISCONNECTED)
                 recordOutcome("disconnected", "server_stopped")
                 recordEvent("server_stopped", null)
                 result.success(statusMap())
-                sink?.success(statusMap())
+                publishStatus()
             }
             "sendTestFrame" -> {
                 val type = call.argument<Int>("type")
@@ -143,7 +180,7 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
                 ) {
                     recordOutcome("malformed_frame", "invalid_test_frame")
                     result.success(statusMap() + ("operationError" to "invalid_test_frame"))
-                    sink?.success(statusMap())
+                    publishStatus()
                     return
                 }
                 val activeLink = link
@@ -167,7 +204,7 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
                     recordOutcome(blocked, "send_rejected")
                     recordEvent("frame_send_blocked", blocked)
                     result.success(statusMap() + ("operationError" to blocked))
-                    sink?.success(statusMap())
+                    publishStatus()
                     return
                 }
                 val accepted = activeLink?.sendFrame(type, payload) ?: activeServer?.sendFrame(type, payload) ?: false
@@ -189,7 +226,7 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
                     statusMap() + ("operationError" to "transport_failure")
                 }
                 result.success(response)
-                sink?.success(statusMap())
+                publishStatus()
             }
             "connect" -> {
                 val peerId = call.argument<String>("peerId")
@@ -207,11 +244,13 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
                 link = null
                 server?.stop()
                 server = null
+                invalidateSessions()
+                framePipe.reset()
                 status = G2cLinkSnapshot(G2cLinkState.DISCONNECTED)
                 recordOutcome("disconnected", "explicit_disconnect")
                 recordEvent("disconnect_requested", null)
                 result.success(statusMap())
-                sink?.success(statusMap())
+                publishStatus()
             }
             else -> result.notImplemented()
         }
@@ -231,7 +270,9 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
         pendingPermission = null
         deferredPermission = null
         sink = null
+        framePipe.reset()
         // Activity/UI disposal must not leave a foreground GATT connection behind.
+        invalidateSessions()
         link?.close()
         link = null
         server?.stop()
@@ -258,16 +299,19 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
         if (pendingPermission != null) return
         discovery?.stop("foreground_required")
         recordEvent("foreground_teardown", null)
+        // Backgrounding invalidates every callback still in flight, so a late transport
+        // status cannot reopen the session while the app is paused.
+        invalidateSessions()
         link?.close()
         link = null
         server?.stop()
         server = null
-        // Both roles are closed, so no frame can arrive; the next connection starts
-        // its own counter series.
-        frameSequence = 0
+        // Both roles are closed, so no frame can arrive. Pending frames and the counter
+        // series are invalidated; the next connection starts from zero.
+        framePipe.reset()
         status = G2cLinkSnapshot(G2cLinkState.DISCONNECTED, "foreground_required")
         recordOutcome("disconnected", "foreground_required")
-        sink?.success(statusMap())
+        publishStatus()
     }
 
     fun onDestroy() {
@@ -278,6 +322,7 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
         )
         pendingPermission = null
         deferredPermission = null
+        invalidateSessions()
         link?.close()
         link = null
         server?.onDestroy()
@@ -285,10 +330,11 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
         discovery?.clear()
         discovery = null
         sink = null
-        // Frame delivery stops with the engine: the pipe is closed, not left open.
+        // Frame delivery stops with the engine: pending work is invalidated, the pipe is
+        // closed and the sink released.
+        framePipe.reset()
         frameSink?.endOfStream()
         frameSink = null
-        frameSequence = 0
         status = G2cLinkSnapshot()
     }
 
@@ -304,7 +350,7 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
             result.success(errorStatus("operation_in_progress")); return
         }
         status = G2cLinkSnapshot(G2cLinkState.DISCONNECTED)
-        lastCandidateCount = 0
+        synchronized(stateLock) { lastCandidateCount = 0 }
         recordEvent("scan_requested", null)
         val scanner = discovery ?: G2cBleDiscovery(appContext) { onDiscoveryChanged() }
             .also { discovery = it }
@@ -388,11 +434,21 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
     }
 
     private fun publishSnapshot(role: String, next: G2cLinkSnapshot) {
+        if (!onPlatformThread()) {
+            // Status state is owned by the platform thread; a BLE callback hands the fact
+            // over instead of mutating and publishing it off-thread. The session token is
+            // re-checked when the posted work runs, so a teardown in between drops it.
+            val session = sessionFor(role)
+            mainHandler.post {
+                if (session == sessionFor(role)) publishSnapshot(role, next)
+            }
+            return
+        }
         status = next
         if (next.state == G2cLinkState.CONNECTED_UNAUTHENTICATED) {
-            // Per-connection counter series: a new connection never continues the
-            // numbering of a previous one.
-            frameSequence = 0
+            // Per-connection counter series: a new connection never continues the numbering
+            // of a previous one, and frames queued for the old connection are dropped.
+            framePipe.reset()
         }
         outcomeForError(next.errorCode)?.let { recordOutcome(it, next.errorCode) }
         recordEvent(
@@ -412,38 +468,60 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
                 recordEvent("server_released", null)
             }
         }
-        sink?.success(statusMap())
+        publishStatus()
     }
 
+    /**
+     * Invalidates every callback still in flight for both roles. Teardown paths bump this
+     * first, so a status or frame arriving after foreground loss is ignored instead of
+     * resurrecting a closed session.
+     */
+    private fun invalidateSessions() {
+        clientSession += 1
+        serverSession += 1
+    }
+
+    private fun sessionFor(role: String): Int = if (role == ROLE_SERVER) serverSession else clientSession
+
     private fun recordEvent(code: String, detail: String?) {
-        diagnosticSequence += 1
-        if (diagnostics.size >= MAX_DIAGNOSTICS) diagnostics.removeFirst()
-        diagnostics.addLast(
-            DiagnosticEvent(
-                sequence = diagnosticSequence,
-                code = code.take(48),
-                detail = detail?.take(64),
-            ),
-        )
+        synchronized(stateLock) {
+            diagnosticSequence += 1
+            if (diagnostics.size >= MAX_DIAGNOSTICS) diagnostics.removeFirst()
+            diagnostics.addLast(
+                DiagnosticEvent(
+                    sequence = diagnosticSequence,
+                    code = code.take(48),
+                    detail = detail?.take(64),
+                ),
+            )
+        }
     }
 
     private fun onDiscoveryChanged() {
         val count = discovery?.results()?.size ?: 0
-        if (count != lastCandidateCount) {
-            lastCandidateCount = count
-            recordEvent("scan_candidates", "count=$count")
+        var changed = false
+        synchronized(stateLock) {
+            if (count != lastCandidateCount) {
+                lastCandidateCount = count
+                changed = true
+            }
         }
-        sink?.success(statusMap())
+        if (changed) recordEvent("scan_candidates", "count=$count")
+        publishStatus()
     }
 
     private fun recordOutcome(outcome: String, detail: String?) {
-        transportOutcome = outcome
-        transportOutcomeDetail = detail
+        synchronized(stateLock) {
+            transportOutcome = outcome
+            transportOutcomeDetail = detail
+        }
     }
 
     /**
-     * Records an inbound TEST-ONLY frame. Only the metadata and a bounded hex preview are
-     * retained; the payload is zeroed immediately and never forwarded to production messaging.
+     * Records an inbound TEST-ONLY frame on the BLE callback thread. Only metadata is
+     * retained: payload content never reaches the status map, the diagnostics ring or the
+     * log. A private copy is queued for the platform thread and the original is zeroed
+     * before this returns, so no callback thread ever touches an EventSink.
      */
     private fun recordReceivedFrame(role: String, frame: G2cGattProtocol.Frame) {
         val size = frame.payload.size
@@ -452,63 +530,134 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
             frame.payload.fill(0)
             recordOutcome("malformed_frame", "invalid_test_frame")
             recordEvent("frame_rejected", "role=$role")
-            sink?.success(statusMap())
+            publishStatus()
             return
         }
-        lastReceivedRole = role
-        lastReceivedType = frame.type
-        lastReceivedBytes = size
-        lastReceivedPreview =
-            frame.payload.take(RECEIVED_PREVIEW_BYTES).joinToString("") { "%02x".format(it) } +
-            if (size > RECEIVED_PREVIEW_BYTES) "…" else ""
-        // Deliver a copy to Dart first: the original is zeroed below and a listener
-        // must never observe a recycled buffer. Nothing is logged and nothing is
-        // buffered when no listener is attached.
-        deliverFrame(role, frame)
+        synchronized(stateLock) {
+            lastReceivedRole = role
+            lastReceivedType = frame.type
+            lastReceivedBytes = size
+            // Constant marker: payload content is never derived, encoded or truncated here.
+            lastReceivedPreview = PREVIEW_WITHHELD
+            receivedFrameCount = (receivedFrameCount + 1).coerceAtMost(Int.MAX_VALUE - 1)
+        }
+        val copy = frame.payload.copyOf()
         frame.payload.fill(0)
-        receivedFrameCount = (receivedFrameCount + 1).coerceAtMost(Int.MAX_VALUE - 1)
+        framePipe.enqueue(role, frame.type, size, copy)
         recordOutcome("received", null)
         recordEvent("frame_received", "role=$role,type=${frame.type},bytes=$size")
-        sink?.success(statusMap())
+        publishStatus()
     }
 
     /**
-     * Forwards one already validated inbound frame as a typed event. Payload bytes are
-     * carried only here, as binary data; they are never logged, never put in the status
-     * map, and never retained by the manager.
+     * Drains one ordered batch on the platform thread. Counters are assigned here and only
+     * for frames that were actually written, so the numbering Dart observes is contiguous,
+     * monotonic and matches enqueue order regardless of which callback thread produced it.
      */
-    private fun deliverFrame(role: String, frame: G2cGattProtocol.Frame) {
-        val events = frameSink ?: return
-        frameSequence = if (frameSequence >= Int.MAX_VALUE - 1) 1 else frameSequence + 1
-        try {
-            events.success(
-                mapOf(
-                    "role" to role,
-                    "type" to frame.type,
-                    "counter" to frameSequence,
-                    "payload" to frame.payload.copyOf(),
-                ),
-            )
-        } catch (error: RuntimeException) {
-            // A failed delivery must not break the BLE callback; report the failure
-            // without any payload content.
-            frameSink = null
-            recordEvent(
-                "frame_delivery_failed",
-                "role=$role,error=${error.javaClass.simpleName}",
-            )
+    private fun deliverFrameBatch(batch: List<G2cQueuedFrame>) {
+        for (queued in batch) {
+            val events = frameSink
+            if (events == null) {
+                // No listener: the frame is released, never buffered.
+                queued.discard()
+                continue
+            }
+            val counter = if (frameSequence >= Int.MAX_VALUE - 1) 1 else frameSequence + 1
+            try {
+                events.success(
+                    mapOf(
+                        "role" to queued.role,
+                        "type" to queued.type,
+                        "counter" to counter,
+                        "payload" to queued.payload,
+                    ),
+                )
+            } catch (error: RuntimeException) {
+                // Not a silent swallow: the sink is released, the loss becomes a diagnostic
+                // without payload content, and the session is failed closed so Dart cannot
+                // keep a half-delivered frame stream.
+                queued.discard()
+                recordEvent(
+                    "frame_delivery_failed",
+                    "role=${queued.role},error=${error.javaClass.simpleName}",
+                )
+                frameSink = null
+                frameSequence = 0
+                failFrameDelivery("frame_delivery_failed")
+                return
+            }
+            frameSequence = counter
+            queued.discard()
         }
     }
 
-    private fun resetReceiveDiagnostics() {
-        transportOutcome = null
-        transportOutcomeDetail = null
-        receivedFrameCount = 0
-        lastReceivedRole = null
-        lastReceivedType = null
-        lastReceivedBytes = null
-        lastReceivedPreview = null
+    /**
+     * A refused frame means Dart cannot trust that it saw every frame. The stream reports an
+     * explicit error and the session is failed closed instead of dropping frames silently.
+     */
+    private fun onFramePipeOverflow() {
+        val events = frameSink
+        frameSink = null
         frameSequence = 0
+        if (events != null) {
+            try {
+                events.error(
+                    "frame_pipe_overflow",
+                    "The bounded frame queue overflowed; the frame stream is closed.",
+                    null,
+                )
+            } catch (error: RuntimeException) {
+                recordEvent(
+                    "frame_error_failed",
+                    "error=${error.javaClass.simpleName}",
+                )
+            }
+        }
+        failFrameDelivery("frame_pipe_overflow")
+    }
+
+    /**
+     * Fails the current session closed after an unrecoverable delivery problem: queued work
+     * is invalidated, both roles are released and the reason is visible in the status.
+     */
+    private fun failFrameDelivery(reason: String) {
+        framePipe.reset()
+        invalidateSessions()
+        link?.close()
+        link = null
+        server?.stop()
+        server = null
+        status = G2cLinkSnapshot(G2cLinkState.DISCONNECTED, reason)
+        recordOutcome("transport_failure", reason)
+        recordEvent("frame_pipe_failed", reason)
+        publishStatus()
+    }
+
+    /** Requests a status publication; the sink is touched only on the platform thread. */
+    private fun publishStatus() {
+        if (sink == null) return
+        statusPublisher.request()
+    }
+
+    private fun publishStatusNow() {
+        val events = sink ?: return
+        events.success(statusMap())
+    }
+
+    private fun onPlatformThread(): Boolean = Looper.myLooper() === Looper.getMainLooper()
+
+    private fun resetReceiveDiagnostics() {
+        synchronized(stateLock) {
+            transportOutcome = null
+            transportOutcomeDetail = null
+            receivedFrameCount = 0
+            lastReceivedRole = null
+            lastReceivedType = null
+            lastReceivedBytes = null
+            lastReceivedPreview = null
+            frameSequence = 0
+        }
+        framePipe.reset()
     }
 
     private fun outcomeForError(code: String?): String? = when {
@@ -585,13 +734,13 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
             permissionError = "permission_settings_required"
             status = G2cLinkSnapshot(G2cLinkState.PERMISSION_DENIED, permissionError)
             result.success(statusMap())
-            sink?.success(statusMap())
+            publishStatus()
             return
         }
         pendingPermission = PendingPermission(missing, result, continueOperation)
         permissionState = "requesting"
         permissionError = null
-        sink?.success(statusMap())
+        publishStatus()
         try {
             activity.requestPermissions(missing.toTypedArray(), PERMISSION_REQUEST_CODE)
         } catch (_: RuntimeException) {
@@ -619,7 +768,7 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
             permissionError = if (permanentlyDenied) "permission_settings_required" else "permission_denied"
             status = G2cLinkSnapshot(G2cLinkState.PERMISSION_DENIED, permissionError)
             pending.result.success(statusMap())
-            sink?.success(statusMap())
+            publishStatus()
             return true
         }
         permissionState = "granted"
@@ -700,11 +849,12 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
             else -> G2cLinkState.CONNECTION_FAILED
         }
         status = G2cLinkSnapshot(state, code)
-        sink?.success(statusMap())
+        publishStatus()
         return statusMap()
     }
 
-    private fun statusMap(): Map<String, Any?> = mapOf(
+    private fun statusMap(): Map<String, Any?> = synchronized(stateLock) {
+        mapOf(
         "testOnly" to true,
         "state" to status.state.name.lowercase(),
         "authenticated" to status.isAuthenticated,
@@ -745,5 +895,6 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
         "discoveryState" to (discovery?.state ?: "idle"),
         "discoveryErrorCode" to discovery?.errorCode,
         "discoveredPeerIds" to (discovery?.results() ?: emptyList<String>()),
-    )
+        )
+    }
 }

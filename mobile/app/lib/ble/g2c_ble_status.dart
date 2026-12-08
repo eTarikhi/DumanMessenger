@@ -65,21 +65,27 @@ class G2cDiagnosticEvent {
   String get label => detail == null ? code : '$code ($detail)';
 }
 
-/// Metadata for one actually decoded inbound test frame. The payload is never retained;
-/// only a bounded hex preview of the received bytes is exposed for diagnostics.
+/// Metadata for one actually decoded inbound test frame. Payload bytes are never exposed:
+/// the native bridge reports the role, the type and the byte count only, and
+/// [payloadPreview] is a fixed non-disclosure marker rather than any representation of the
+/// payload. Bytes are never hashed, encoded, truncated or otherwise transformed here.
 class G2cReceivedFrame {
   const G2cReceivedFrame({
     required this.role,
     required this.type,
     required this.payloadBytes,
-    required this.payloadPreview,
   });
 
   /// `server` for the GATT peripheral role, `client` for the GATT central role.
   final String role;
   final int type;
   final int payloadBytes;
-  final String payloadPreview;
+
+  /// The only value payload previews may carry.
+  static const String previewWithheld = 'withheld';
+
+  /// Always [previewWithheld]: payload content is not available to widgets or diagnostics.
+  String get payloadPreview => previewWithheld;
 }
 
 class G2cBleStatus {
@@ -244,11 +250,12 @@ class G2cBleStatus {
           rawReceivedPreview.length > 96) {
         throw const FormatException('Invalid G2-C received frame metadata.');
       }
+      // The preview string is validated for schema compatibility and then dropped: its
+      // content is never surfaced, so no payload representation can reach the UI.
       lastReceivedFrame = G2cReceivedFrame(
         role: rawReceivedRole,
         type: rawReceivedType,
         payloadBytes: rawReceivedBytes,
-        payloadPreview: rawReceivedPreview,
       );
     }
     final rawReceivedCount = map['receivedFrameCount'];

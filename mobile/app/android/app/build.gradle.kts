@@ -55,6 +55,11 @@ dependencies {
     add("androidTestImplementation", "androidx.test.ext:junit:1.2.1")
     add("androidTestImplementation", "androidx.test:runner:1.6.2")
     add("androidTestImplementation", "androidx.test:core:1.6.1")
+    // JVM-only unit tests for the platform-thread delivery primitives
+    // (`./gradlew :app:testDebugUnitTest`, or `flutter test` for the Dart suites).
+    // They are not resolved by assembleDebug, `flutter build apk`, or the
+    // instrumented tests, and they need no device.
+    add("testImplementation", "junit:junit:4.13.2")
 }
 
 flutter {

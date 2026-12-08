@@ -605,10 +605,9 @@ class _G2cBleScreenState extends State<G2cBleScreen> with WidgetsBindingObserver
                 _row('Last received type', '${_status.lastReceivedFrame!.type}'),
                 _row('Last received bytes', '${_status.lastReceivedFrame!.payloadBytes}'),
                 _row(
-                  'Received payload preview',
-                  _status.lastReceivedFrame!.payloadPreview.isEmpty
-                      ? '(empty payload)'
-                      : _status.lastReceivedFrame!.payloadPreview,
+                  'Received payload',
+                  'Not displayed: only the role, type and byte count are reported. '
+                      'Payload bytes are never shown, encoded or summarised.',
                   valueKey: const Key('g2c-received-preview'),
                 ),
               ],

@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:duman_messenger/ble/g2c_ble_bridge.dart';
 import 'package:duman_messenger/ble/g2c_ble_status.dart';
 import 'package:duman_messenger/ble/g2c_frame_channel.dart';
+import 'package:duman_messenger/link/g2d_link_session.dart';
 import 'package:duman_messenger/screens/g2c_ble_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -158,7 +159,6 @@ void main() {
           role: 'client',
           type: 1,
           payloadBytes: 5,
-          payloadPreview: '68656c6c6f',
         ),
       ),
     );
@@ -166,7 +166,12 @@ void main() {
 
     expect(_text(tester, const Key('g2c-transport-outcome')), 'Remote frame received');
     expect(_text(tester, const Key('g2c-received-count')), '2');
-    expect(_text(tester, const Key('g2c-received-preview')), '68656c6c6f');
+    // Privacy: no payload representation ever reaches the widget tree.
+    expect(
+      _text(tester, const Key('g2c-received-preview')),
+      contains('Not displayed'),
+    );
+    expect(find.textContaining('68656c6c6f'), findsNothing);
     expect(find.textContaining('transport evidence only'), findsOneWidget);
     expect(find.text('GATT client (central)'), findsWidgets);
   });
@@ -240,7 +245,6 @@ void main() {
           role: 'server',
           type: 1,
           payloadBytes: 2,
-          payloadPreview: '6869',
         ),
       ),
     );
@@ -262,7 +266,6 @@ void main() {
           role: 'server',
           type: 1,
           payloadBytes: 2,
-          payloadPreview: '6869',
         ),
       ),
     );
@@ -621,18 +624,29 @@ void main() {
       _status(state: G2cLinkState.serviceReady, activeRole: 'client'),
     );
     addTearDown(api.close);
+    final session = G2dLinkSession();
 
-    await tester.pumpWidget(MaterialApp(home: G2cBleScreen(bridge: api)));
+    await tester.pumpWidget(
+      MaterialApp(home: G2cBleScreen(bridge: api, session: session)),
+    );
     await tester.pumpAndSettle();
+    expect(session.snapshot.state, G2dLinkSessionState.serviceReady);
     expect(api.hasFrameListener, isTrue);
     expect(api.framePipeCount, 1);
-    final pausedId = _text(tester, const Key('g2c-session-id'));
+    final pausedId = session.snapshot.sessionId;
+    expect(pausedId, isNotNull);
 
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     await tester.pumpAndSettle();
 
-    expect(_text(tester, const Key('g2c-session-state')), 'Closed');
-    expect(_text(tester, const Key('g2c-session-end')), 'foreground_required');
+    // Flutter stops producing frames before lifecycle observers run, so a paused
+    // widget cannot repaint. The lifecycle guarantees are asserted on the session
+    // record and the frame pipe instead of on stale rendered text.
+    expect(session.isBackgrounded, isTrue);
+    expect(session.snapshot.state, G2dLinkSessionState.closed);
+    expect(session.snapshot.closeReason, 'foreground_required');
+    expect(session.snapshot.sessionId, pausedId);
+    expect(session.authenticated, isFalse);
     expect(api.hasFrameListener, isFalse);
     expect(api.operations, contains('disconnect'));
 
@@ -642,14 +656,81 @@ void main() {
     // The resumed screen listens on a fresh pipe and shows no stale identifier.
     expect(api.framePipeCount, 2);
     expect(api.hasFrameListener, isTrue);
+    expect(session.isBackgrounded, isFalse);
+    expect(session.snapshot.state, G2dLinkSessionState.idle);
+    expect(session.snapshot.sessionId, isNull);
     expect(_text(tester, const Key('g2c-session-id')), 'None');
     expect(_text(tester, const Key('g2c-session-received')), '0');
 
     api.publish(_status(state: G2cLinkState.connecting, activeRole: 'client'));
     await tester.pumpAndSettle();
-    final nextId = _text(tester, const Key('g2c-session-id'));
-    expect(nextId, isNot('None'));
+    final nextId = session.snapshot.sessionId;
+    expect(nextId, isNotNull);
     expect(nextId, isNot(pausedId));
+    expect(_text(tester, const Key('g2c-session-id')), nextId);
+  });
+
+  testWidgets('a foreground disconnect renders the closed session and its reason',
+      (tester) async {
+    final api = _FakeG2cBleApi(
+      _status(state: G2cLinkState.serviceReady, activeRole: 'client'),
+    );
+    addTearDown(api.close);
+
+    await tester.pumpWidget(MaterialApp(home: G2cBleScreen(bridge: api)));
+    await tester.pumpAndSettle();
+    // In the foreground the widget tree does repaint, so the close is visible.
+    expect(_text(tester, const Key('g2c-session-state')),
+        'Service ready — unauthenticated');
+
+    api.publish(_status(
+      state: G2cLinkState.disconnected,
+      activeRole: 'client',
+      transportOutcome: G2cTransportOutcome.disconnected,
+      transportOutcomeDetail: 'explicit_disconnect',
+    ));
+    await tester.pumpAndSettle();
+
+    expect(_text(tester, const Key('g2c-session-state')), 'Closed');
+    expect(_text(tester, const Key('g2c-session-end')), 'disconnected');
+    expect(find.text('No — protocol not implemented'), findsOneWidget);
+  });
+
+  testWidgets('known payload bytes never appear in the status-derived widget tree',
+      (tester) async {
+    // Built through the real status parser so the native map is exercised end to end.
+    final status = G2cBleStatus.fromMap(<Object?, Object?>{
+      'testOnly': true,
+      'state': 'service_ready',
+      'authenticated': false,
+      'discoveryState': 'idle',
+      'permissionState': 'granted',
+      'permissionNames': <Object?>[],
+      'discoveredPeerIds': <Object?>[],
+      'activeRole': 'client',
+      'transportOutcome': 'received',
+      'receivedFrameCount': 1,
+      'lastReceivedFrameRole': 'client',
+      'lastReceivedFrameType': 9,
+      'lastReceivedFrameBytes': 6,
+      // A bridge that still sent a payload-derived preview must not leak it into the UI.
+      'lastReceivedFramePreview': 'deadbeefcafe',
+    });
+    final api = _FakeG2cBleApi(status);
+    addTearDown(api.close);
+
+    await tester.pumpWidget(MaterialApp(home: G2cBleScreen(bridge: api)));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('deadbeef'), findsNothing);
+    expect(
+      _text(tester, const Key('g2c-received-preview')),
+      contains('Not displayed'),
+    );
+    // Reception is still reported as transport evidence only.
+    expect(_text(tester, const Key('g2c-received-count')), '1');
+    expect(find.textContaining('transport evidence only'), findsOneWidget);
   });
 
   testWidgets('a frame-pipe error tears the session down with a visible code',

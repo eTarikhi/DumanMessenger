@@ -1,5 +1,3 @@
-import 'dart:typed_data';
-
 import 'package:duman_messenger/ble/g2c_ble_bridge.dart';
 import 'package:duman_messenger/ble/g2c_frame_channel.dart';
 import 'package:flutter/services.dart';

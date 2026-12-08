@@ -224,6 +224,54 @@ void main() {
     expect(session.snapshot.framesReceived, 1);
   });
 
+  test('a backgrounded session ignores every stale transport fact', () {
+    final session = G2dLinkSession();
+    addTearDown(session.dispose);
+
+    session.onStatus(_status(G2cLinkState.connecting));
+    final id = session.snapshot.sessionId;
+    session.onStatus(_status(G2cLinkState.serviceReady));
+    expect(id, isNotNull);
+
+    session.onLifecyclePaused();
+    expect(session.isBackgrounded, isTrue);
+    expect(session.snapshot.state, G2dLinkSessionState.closed);
+    expect(session.snapshot.closeReason, 'foreground_required');
+
+    // Every stale fact that could otherwise open or advance a session is discarded.
+    session.onStatus(_status(G2cLinkState.connecting));
+    session.onStatus(_status(G2cLinkState.connectedUnauthenticated));
+    session.onStatus(_status(G2cLinkState.serviceReady));
+    session.onFrame(_frame(counter: 1));
+    session.onFrameError(
+      const G2cFrameChannelException('frame_pipe_overflow', 'overflow'),
+    );
+    session.noteFrameSent();
+
+    expect(session.snapshot.state, G2dLinkSessionState.closed);
+    expect(session.snapshot.sessionId, id);
+    expect(session.snapshot.closeReason, 'foreground_required');
+    expect(session.snapshot.framesReceived, 0);
+    expect(session.snapshot.framesSent, 0);
+    // The authentication invariant survives every lifecycle transition.
+    expect(session.snapshot.authenticated, isFalse);
+    expect(session.authenticated, isFalse);
+
+    // No automatic reconnect: resuming only clears the record. A session needs a new
+    // legitimate transport lifecycle event.
+    session.onLifecycleResumed();
+    expect(session.isBackgrounded, isFalse);
+    expect(session.snapshot.state, G2dLinkSessionState.idle);
+    expect(session.snapshot.sessionId, isNull);
+    expect(session.snapshot.framesReceived, 0);
+
+    session.onStatus(_status(G2cLinkState.connecting));
+    expect(session.snapshot.state, G2dLinkSessionState.connecting);
+    expect(session.snapshot.sessionId, isNotNull);
+    expect(session.snapshot.sessionId, isNot(id));
+    expect(session.snapshot.sessionId, matches(_sessionIdPattern));
+  });
+
   test('a frame with no session fails closed, a frame after teardown is ignored',
       () {
     final session = G2dLinkSession();
