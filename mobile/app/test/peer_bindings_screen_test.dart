@@ -99,8 +99,17 @@ void main() {
         formatPeerFingerprintForDisplay(fingerprint));
     expect(find.byKey(const Key('peer-full-fingerprint-0')), findsNothing);
     expect(find.text(grouped), findsNothing, reason: 'not revealed by default');
-    expect(find.text(peer.binding.toBase64Url()), findsNothing,
-        reason: 'no binding text on screen');
+    // The field holds what was pasted — that is the user's own input, kept so it can be
+    // re-submitted. The *card* must show none of it, and the complete fingerprint appears
+    // nowhere until it is asked for.
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('peer-card-0')),
+        matching: find.text(peer.binding.toBase64Url()),
+      ),
+      findsNothing,
+      reason: 'the record card shows no binding text',
+    );
 
     await tapKey(tester, const Key('peer-reveal-0'));
     expect(tester.widget<SelectableText>(
