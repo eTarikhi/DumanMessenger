@@ -186,6 +186,7 @@ void main() {
     final G2dPeerEntry rejected =
         await repository.reject((await store.load()).single.identityFingerprint);
     expect(rejected.state, G2dIdentityVerificationState.bindingInvalid);
+    expect(rejected.record.decision, G2dIdentityBindingRecord.decisionUserRejected);
     final List<int> pin = rejected.binding.toBytes();
     final int savesAfterReject = store.saves;
 
@@ -194,6 +195,8 @@ void main() {
 
     expect(attempt.status, G2dPeerImportStatus.peerPreviouslyRejected);
     expect(attempt.entry!.state, G2dIdentityVerificationState.bindingInvalid);
+    expect(attempt.entry!.record.decision,
+        G2dIdentityBindingRecord.decisionUserRejected);
     expect(attempt.entry!.binding.toBytes(), pin, reason: 'pin untouched');
     expect(store.saves, savesAfterReject, reason: 'zero writes for the refusal');
 
@@ -223,6 +226,9 @@ void main() {
     expect(second.state, G2dIdentityVerificationState.bindingInvalid);
     expect(second.record.stateChangedAtMillis, first.record.stateChangedAtMillis);
     expect(second.record.reason, first.record.reason);
+    expect(second.record.decision, first.record.decision,
+        reason: 'the recorded decision is the one that was written');
+    expect(second.record.decision, G2dIdentityBindingRecord.decisionUserRejected);
     expect(second.binding.toBytes(), first.binding.toBytes());
   });
 
@@ -236,12 +242,102 @@ void main() {
         await repository.reject((await store.load()).single.identityFingerprint);
     final int saves = store.saves;
 
+    expect(rejected.isRejected, isTrue);
     await expectLater(
       repository.trust(rejected.identityFingerprint),
       throwsA(isA<G2dBindingStateError>()),
     );
     expect(store.saves, saves, reason: 'a refused transition writes nothing');
     expect((await store.load()).single.isTrusted, isFalse);
+    expect((await store.load()).single.state,
+        G2dIdentityVerificationState.bindingInvalid);
+  });
+
+  test('reject writes the state and the explicit decision in one save', () async {
+    final _CountingStore store = _CountingStore();
+    final G2dPeerBindingRepository repository =
+        G2dPeerBindingRepository(store: store, nowMillis: () => 7000);
+    final _Peer peer = await _makePeer(83);
+    final G2dPeerImportResult imported =
+        await repository.importBinding(peer.binding.toBase64Url());
+    expect(imported.entry!.isRejected, isFalse,
+        reason: 'a verified peer has not been refused');
+    expect(imported.entry!.record.decision, isNull);
+
+    final int saves = store.saves;
+    final G2dPeerEntry rejected =
+        await repository.reject(imported.entry!.identityFingerprint);
+
+    expect(store.saves, saves + 1, reason: 'one write carries both fields');
+    expect(rejected.state, G2dIdentityVerificationState.bindingInvalid);
+    expect(rejected.record.decision, G2dIdentityBindingRecord.decisionUserRejected);
+    expect(rejected.record.stateChangedAtMillis, 7000);
+    expect(rejected.record.reason, 'rejected_by_user');
+    expect(rejected.isRejected, isTrue);
+    expect(rejected.isTrusted, isFalse);
+    expect(rejected.binding.toBytes(), peer.binding.toBytes(), reason: 'pin kept');
+
+    final G2dPeerEntry stored = (await store.load()).single;
+    expect(stored.record.decision, G2dIdentityBindingRecord.decisionUserRejected);
+    expect(stored.toMap(), rejected.toMap(),
+        reason: 'what was written is what is read back');
+  });
+
+  test('a legacy rejection without a decision stays terminal and is not migrated',
+      () async {
+    // The exact shape the previous build stored: no decision key, the refusal carried by
+    // the state and the free-text reason alone. Read through the production codec.
+    final _Peer peer = await _makePeer(89);
+    final String fingerprint = await G2dIdentityKeyProvider.fingerprintOfPublicKey(
+      peer.binding.ed25519PublicKey,
+    );
+    final G2dPeerEntry legacy = G2dPeerEntry.fromMap(<String, Object?>{
+      'identityFingerprint': fingerprint,
+      'binding': peer.binding.toBase64Url(),
+      'record': <String, Object?>{
+        'version': 1,
+        'identityFingerprint': fingerprint,
+        'exchangeFingerprint': await peer.binding.exchangeKeyFingerprint(),
+        'state': 'bindingInvalid',
+        'stateChangedAtMillis': 900,
+        'reason': 'rejected_by_user',
+      },
+    });
+    final _CountingStore store = _CountingStore(initial: <G2dPeerEntry>[legacy]);
+    final G2dPeerBindingRepository repository =
+        G2dPeerBindingRepository(store: store);
+
+    expect(legacy.record.decision, isNull, reason: 'no decision was ever written');
+    expect(legacy.record.isUserRejected, isFalse);
+    expect(legacy.isRejected, isTrue, reason: 'the conservative reading of the state');
+    expect(legacy.isTrusted, isFalse);
+
+    // Ordinary re-import — the same binding, then a genuine rotation — writes nothing.
+    expect(
+      (await repository.importBinding(peer.binding.toBase64Url())).status,
+      G2dPeerImportStatus.peerPreviouslyRejected,
+    );
+    final _Peer rotated = await _makePeer(89,
+        exchangeBase: 101, generation: 2, previous: peer.binding);
+    expect(
+      (await repository.importBinding(rotated.binding.toBase64Url())).status,
+      G2dPeerImportStatus.peerPreviouslyRejected,
+    );
+    expect(store.saves, 0, reason: 'a refusal is not a storage write');
+
+    await expectLater(
+      repository.trust(fingerprint),
+      throwsA(isA<G2dBindingStateError>()),
+    );
+    expect(store.saves, 0, reason: 'trusting a refusal writes nothing');
+
+    // A second rejection backfills nothing and re-dates nothing: the record is left as
+    // the build that wrote it left it, and it keeps refusing.
+    final G2dPeerEntry again = await repository.reject(fingerprint);
+    expect(store.saves, 0, reason: 'a legacy refusal is not migrated by a decision');
+    expect(again.record.decision, isNull);
+    expect(again.record.stateChangedAtMillis, 900);
+    expect(again.binding.toBytes(), peer.binding.toBytes());
   });
 
   test('a failed write on first contact is a status, not an exception', () async {

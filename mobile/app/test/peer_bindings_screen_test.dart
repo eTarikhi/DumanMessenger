@@ -1,5 +1,6 @@
 import 'package:cryptography/cryptography.dart';
 import 'package:duman_messenger/identity/binding_trust.dart';
+import 'package:duman_messenger/identity/identity_key_provider.dart';
 import 'package:duman_messenger/identity/identity_models.dart';
 import 'package:duman_messenger/identity/identity_channel.dart';
 import 'package:duman_messenger/identity/key_binding.dart';
@@ -199,14 +200,25 @@ void main() {
     await answerDialog(tester, accept: true);
 
     // What this device did, not a verdict about a signature.
-    expect(textOf(tester, const Key('peer-state-0')), contains('Rejected on this device'));
+    expect(
+      textOf(tester, const Key('peer-state-0')),
+      'Rejected on this device — not trusted. The pinned fingerprint is kept '
+      'as evidence.',
+    );
     expect(textOf(tester, const Key('peer-state-0')), isNot(contains('Binding invalid')));
+    expect(
+      textOf(tester, const Key('peer-state-0')),
+      isNot(contains('cannot be used')),
+      reason: 'the refusal this screen recorded is not worded as a legacy record',
+    );
     expect(find.byKey(const Key('peer-card-0')), findsOneWidget,
         reason: 'rejection is not deletion');
     expect(find.byKey(const Key('peer-reject-0')), findsNothing);
     expect(find.byKey(const Key('peer-trust-0')), findsNothing);
 
     final G2dPeerEntry rejected = (await repository.list()).single;
+    expect(rejected.record.decision, G2dIdentityBindingRecord.decisionUserRejected,
+        reason: 'the tap records the decision that earns this sentence');
     expect(rejected.binding.toBytes(), peer.binding.toBytes(),
         reason: 'the pin survives the rejection');
     expect(rejected.isTrusted, isFalse);
@@ -216,6 +228,57 @@ void main() {
     expect(find.text('This peer was rejected on this device. Nothing was imported.'),
         findsOneWidget);
     expect((await repository.list()).single.state, rejected.state);
+  });
+
+  testWidgets('a legacy rejection is worded neutrally and offers no decision',
+      (tester) async {
+    // A record from before the decision field existed: the refusal is in the state and
+    // the free-text reason only, and the screen must not attribute that to a person.
+    final _Peer peer = await _makePeer(47);
+    final String fingerprint = await G2dIdentityKeyProvider.fingerprintOfPublicKey(
+      peer.binding.ed25519PublicKey,
+    );
+    final G2dInMemoryPeerBindingStore store = G2dInMemoryPeerBindingStore(
+      initial: <G2dPeerEntry>[
+        G2dPeerEntry.fromMap(<String, Object?>{
+          'identityFingerprint': fingerprint,
+          'binding': peer.binding.toBase64Url(),
+          'record': <String, Object?>{
+            'version': 1,
+            'identityFingerprint': fingerprint,
+            'exchangeFingerprint': await peer.binding.exchangeKeyFingerprint(),
+            'state': 'bindingInvalid',
+            'stateChangedAtMillis': 900,
+            'reason': 'rejected_by_user',
+          },
+        }),
+      ],
+    );
+    final G2dPeerBindingRepository repository =
+        await pumpScreen(tester, store: store);
+
+    expect(
+      textOf(tester, const Key('peer-state-0')),
+      'This record cannot be used and is not trusted. Its pinned fingerprint is kept.',
+    );
+    expect(textOf(tester, const Key('peer-state-0')),
+        isNot(contains('Rejected on this device')),
+        reason: 'this record never recorded a decision');
+    expect(find.byKey(const Key('peer-card-0')), findsOneWidget,
+        reason: 'the evidence is still listed');
+    expect(find.byKey(const Key('peer-reject-0')), findsNothing);
+    expect(find.byKey(const Key('peer-trust-0')), findsNothing);
+
+    final G2dPeerEntry legacy = (await repository.list()).single;
+    expect(legacy.record.decision, isNull);
+    expect(legacy.isRejected, isTrue, reason: 'a legacy refusal is still a refusal');
+    expect(legacy.isTrusted, isFalse);
+
+    // And the import gate refuses it like any other rejection: no write, no reopening.
+    await importText(tester, peer.binding.toBase64Url());
+    expect(find.text('This peer was rejected on this device. Nothing was imported.'),
+        findsOneWidget);
+    expect((await repository.list()).single.toMap(), legacy.toMap());
   });
 
   testWidgets('text that is not a binding is refused in a sentence', (tester) async {

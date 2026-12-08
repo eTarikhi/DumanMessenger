@@ -164,9 +164,12 @@ class G2dKeystorePeerBindingStore implements G2dPeerBindingStore {
   /// [G2dPeerEntry.isTrusted] trusts a record whose state is `acceptedByUser`, and a
   /// stored record must therefore describe the keys it is trusted for.
   ///
-  /// A rejected entry is exempt: rejecting a change keeps the old pin and keeps naming
-  /// the refused key, so the refusal is not rewritten out of the record. That state
-  /// carries no trust, so nothing is gained by forcing the two back together.
+  /// A rejected entry — [G2dPeerEntry.isRejected], which covers both a record carrying the
+  /// explicit decision and an older one whose only trace is
+  /// [G2dIdentityVerificationState.bindingInvalid] — is exempt: rejecting a change keeps
+  /// the old pin and keeps naming the refused key, so the refusal is not rewritten out of
+  /// the record. Neither shape carries any trust, so nothing is gained by forcing the two
+  /// back together.
   static Future<void> _requireBelievable(G2dPeerEntry entry) async {
     final String fingerprint = await G2dIdentityKeyProvider.fingerprintOfPublicKey(
       entry.binding.ed25519PublicKey,
@@ -181,7 +184,7 @@ class G2dKeystorePeerBindingStore implements G2dPeerBindingStore {
         'a stored peer binding is not signed by the key it names',
       );
     }
-    if (entry.state != G2dIdentityVerificationState.bindingInvalid) {
+    if (!entry.isRejected) {
       final String described = entry.observedBinding == null
           ? await entry.binding.exchangeKeyFingerprint()
           : await entry.observedBinding!.exchangeKeyFingerprint();

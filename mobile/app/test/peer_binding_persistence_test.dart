@@ -157,8 +157,20 @@ void main() {
     final G2dPeerEntry rejected = (await relaunchedStore().load()).single;
     expect(rejected.state, G2dIdentityVerificationState.bindingInvalid);
     expect(rejected.record.reason, 'rejected_by_user');
+    expect(rejected.record.decision,
+        G2dIdentityBindingRecord.decisionUserRejected);
+    expect(rejected.isRejected, isTrue);
     expect(rejected.binding.toBytes(), peer.binding.toBytes(), reason: 'evidence kept');
     expect(rejected.isTrusted, isFalse);
+
+    // The decision is in the document itself, not only in the object that wrote it.
+    final Map<String, Object?> written =
+        jsonDecode(platform.storedPeers!) as Map<String, Object?>;
+    final Map<String, Object?> storedRecord =
+        ((written['peers']! as List<Object?>).single as Map<String, Object?>)['record']!
+            as Map<String, Object?>;
+    expect(storedRecord['decision'], 'user_rejected');
+    expect(storedRecord['state'], 'bindingInvalid');
 
     // Rejection is terminal: the peer's own next rotation is refused, not reviewed.
     final _Peer rotated = await _makePeer(13, exchangeBase: 71, generation: 2,
@@ -192,12 +204,68 @@ void main() {
 
     final G2dPeerEntry rejected = (await relaunchedStore().load()).single;
     expect(rejected.state, G2dIdentityVerificationState.bindingInvalid);
+    expect(rejected.record.decision,
+        G2dIdentityBindingRecord.decisionUserRejected);
     expect(rejected.binding.toBytes(), first.binding.toBytes(), reason: 'pin kept');
     expect(rejected.record.exchangeFingerprint,
         await rotated.binding.exchangeKeyFingerprint(),
         reason: 'the record still names the refused key');
     expect(rejected.observedBinding, isNull);
     expect(rejected.isTrusted, isFalse);
+  });
+
+  test('a legacy rejected document loads, keeps its pin, and stays refused', () async {
+    // What the previous build wrote for a refusal made while a change was waiting: the
+    // pin is the old key, the record names the refused key, and there is no decision key
+    // anywhere. The store's consistency exemption has to read this back.
+    final _Peer peer = await _makePeer(67);
+    final _Peer rotated = await _makePeer(67,
+        exchangeBase: 103, generation: 2, previous: peer.binding);
+    final String fingerprint = await G2dIdentityKeyProvider.fingerprintOfPublicKey(
+      peer.binding.ed25519PublicKey,
+    );
+    platform.peersLoadOverride = document(<Object?>[
+      <String, Object?>{
+        'identityFingerprint': fingerprint,
+        'binding': peer.binding.toBase64Url(),
+        'record': <String, Object?>{
+          'version': 1,
+          'identityFingerprint': fingerprint,
+          'exchangeFingerprint': await rotated.binding.exchangeKeyFingerprint(),
+          'state': 'bindingInvalid',
+          'stateChangedAtMillis': 900,
+          'reason': 'rejected_by_user',
+        },
+      },
+    ]);
+
+    final int writes = platform.peerSaveCount;
+    final G2dPeerEntry legacy = (await relaunchedStore().load()).single;
+    expect(legacy.state, G2dIdentityVerificationState.bindingInvalid);
+    expect(legacy.record.decision, isNull);
+    expect(legacy.isRejected, isTrue, reason: 'the state alone is enough to refuse');
+    expect(legacy.binding.toBytes(), peer.binding.toBytes(), reason: 'pin kept');
+    expect(legacy.observedBinding, isNull);
+    expect(legacy.isTrusted, isFalse);
+
+    // The same binding and the genuine rotation it refused are both refused again.
+    expect(
+      (await relaunchedRepository().importBinding(peer.binding.toBase64Url())).status,
+      G2dPeerImportStatus.peerPreviouslyRejected,
+    );
+    expect(
+      (await relaunchedRepository().importBinding(rotated.binding.toBase64Url())).status,
+      G2dPeerImportStatus.peerPreviouslyRejected,
+    );
+    await expectLater(
+      relaunchedRepository().trust(fingerprint),
+      throwsA(isA<G2dBindingStateError>()),
+    );
+    expect(platform.peerSaveCount, writes, reason: 'nothing rewrites a legacy refusal');
+
+    final G2dPeerEntry after = (await relaunchedStore().load()).single;
+    expect(after.record.decision, isNull, reason: 'loading does not migrate a record');
+    expect(after.toMap(), legacy.toMap());
   });
 
   test('a damaged document fails closed and is never replaced', () async {
@@ -258,6 +326,55 @@ void main() {
     final G2dPeerEntry stillStored = (await relaunchedStore().load()).single;
     expect(stillStored.binding.toBytes(), peer.binding.toBytes());
     expect(stillStored.isTrusted, isFalse);
+  });
+
+  test('a decision this build does not define fails the document closed', () async {
+    final _Peer peer = await _makePeer(71);
+    final G2dPeerEntry entry =
+        (await repository.importBinding(peer.binding.toBase64Url())).entry!;
+    final Map<String, Object?> map = entry.toMap();
+    final Map<String, Object?> record =
+        map['record']! as Map<String, Object?>;
+
+    for (final Object? bad in <Object?>[
+      'trusted_forever',
+      'USER_REJECTED',
+      7,
+      <String>['user_rejected'],
+    ]) {
+      platform.peersLoadOverride = document(<Object?>[
+        <String, Object?>{
+          ...map,
+          'record': <String, Object?>{...record, 'decision': bad},
+        },
+      ]);
+      await expectLater(
+        relaunchedStore().load(),
+        throwsA(isA<G2dPeerStorageException>()),
+        reason: 'decision=$bad',
+      );
+    }
+
+    // A decision on a state that is not a refusal is the same kind of damage, even
+    // though every other field of this record is internally consistent.
+    platform.peersLoadOverride = document(<Object?>[
+      <String, Object?>{
+        ...map,
+        'record': <String, Object?>{
+          ...record,
+          'state': 'bindingVerified',
+          'decision': 'user_rejected',
+        },
+      },
+    ]);
+    await expectLater(
+      relaunchedStore().load(),
+      throwsA(isA<G2dPeerStorageException>()),
+    );
+
+    // None of those reads rewrote the document that was already stored.
+    platform.peersLoadOverride = null;
+    expect((await relaunchedStore().load()).single.toMap(), map);
   });
 
   test('a stored record cannot claim trust for a key it does not pin', () async {

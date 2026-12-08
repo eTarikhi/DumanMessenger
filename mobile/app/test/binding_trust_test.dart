@@ -223,6 +223,161 @@ void main() {
       throwsFormatException,
     );
   });
+
+  test('an explicit rejection decision round-trips with its state', () async {
+    final _Keys keys = await _keys(37);
+    final G2dIdentityBindingRecord rejected = G2dIdentityBindingRecord(
+      identityFingerprint: identityA,
+      exchangeFingerprint: await keys.binding.exchangeKeyFingerprint(),
+      state: G2dIdentityVerificationState.bindingInvalid,
+      stateChangedAtMillis: 5000,
+      reason: 'rejected_by_user',
+      decision: G2dIdentityBindingRecord.decisionUserRejected,
+    );
+
+    expect(rejected.state, G2dIdentityVerificationState.bindingInvalid,
+        reason: 'the five state names did not change');
+    expect(rejected.isUserRejected, isTrue);
+    expect(rejected.toMap()['decision'], 'user_rejected');
+    expect(rejected.toMap()['state'], 'bindingInvalid',
+        reason: 'the decision is a second key, not a sixth state');
+
+    final G2dIdentityBindingRecord decoded =
+        G2dIdentityBindingRecord.fromMap(rejected.toMap());
+    expect(decoded.toMap(), rejected.toMap());
+    expect(decoded.decision, G2dIdentityBindingRecord.decisionUserRejected);
+    expect(decoded.isUserRejected, isTrue);
+    expect(decoded.isAccepted, isFalse);
+  });
+
+  test('a record written before the decision field decodes to exactly what it was', () {
+    // Byte-for-byte what the previous build wrote for a refusal: the state and the
+    // free-text reason, and no decision key.
+    final Map<String, Object?> legacy = <String, Object?>{
+      'version': 1,
+      'identityFingerprint': identityA,
+      'exchangeFingerprint': 'cc' * 32,
+      'state': 'bindingInvalid',
+      'stateChangedAtMillis': 4000,
+      'reason': 'rejected_by_user',
+    };
+
+    final G2dIdentityBindingRecord decoded = G2dIdentityBindingRecord.fromMap(legacy);
+
+    expect(decoded.state, G2dIdentityVerificationState.bindingInvalid);
+    expect(decoded.reason, 'rejected_by_user');
+    expect(decoded.decision, isNull, reason: 'the free-text reason is not a decision');
+    expect(decoded.isUserRejected, isFalse);
+    expect(decoded.toMap(), legacy,
+        reason: 'decoding and re-encoding a legacy record adds nothing');
+
+    // Even a reason string spelled like the decision does not become one: only the key
+    // that means it is read as a decision.
+    final G2dIdentityBindingRecord spelled = G2dIdentityBindingRecord.fromMap(
+      <String, Object?>{...legacy, 'reason': 'user_rejected'},
+    );
+    expect(spelled.decision, isNull);
+    expect(spelled.isUserRejected, isFalse);
+    expect(spelled.toMap().containsKey('decision'), isFalse);
+  });
+
+  test('an unknown or mistyped decision is refused, not repaired', () {
+    Map<String, Object?> withDecision(Object? value) => <String, Object?>{
+          'version': 1,
+          'identityFingerprint': identityA,
+          'exchangeFingerprint': 'cc' * 32,
+          'state': 'bindingInvalid',
+          'decision': value,
+        };
+
+    for (final Object? bad in <Object?>[
+      'trusted_forever',
+      'USER_REJECTED',
+      'userRejected',
+      '',
+      7,
+      true,
+      <String>['user_rejected'],
+    ]) {
+      expect(
+        () => G2dIdentityBindingRecord.fromMap(withDecision(bad)),
+        throwsFormatException,
+        reason: 'decision=$bad',
+      );
+    }
+
+    // An explicit JSON null is "no decision recorded", the same as an absent key.
+    final G2dIdentityBindingRecord explicitNull =
+        G2dIdentityBindingRecord.fromMap(withDecision(null));
+    expect(explicitNull.decision, isNull);
+    expect(explicitNull.isUserRejected, isFalse);
+    expect(explicitNull.toMap().containsKey('decision'), isFalse);
+  });
+
+  test('a decision attached to any other state is refused', () {
+    for (final String state in <String>[
+      'unverified',
+      'bindingVerified',
+      'identityChanged',
+    ]) {
+      expect(
+        () => G2dIdentityBindingRecord.fromMap(<String, Object?>{
+          'version': 1,
+          'identityFingerprint': identityA,
+          'exchangeFingerprint': 'cc' * 32,
+          'state': state,
+          'decision': 'user_rejected',
+        }),
+        throwsFormatException,
+        reason: state,
+      );
+    }
+
+    // `acceptedByUser` needs its own facts, so supply them: the decision is the only
+    // thing wrong with this map, and it must still be refused.
+    expect(
+      () => G2dIdentityBindingRecord.fromMap(<String, Object?>{
+        'version': 1,
+        'identityFingerprint': identityA,
+        'exchangeFingerprint': 'cc' * 32,
+        'state': 'acceptedByUser',
+        'acceptedAtMillis': 1000,
+        'reason': 'user_accepted',
+        'decision': 'user_rejected',
+      }),
+      throwsFormatException,
+      reason: 'nobody accepts and refuses in one record',
+    );
+
+    // The constructor enforces the same rule without a map in the way.
+    expect(
+      () => G2dIdentityBindingRecord(
+        identityFingerprint: identityA,
+        exchangeFingerprint: 'cc' * 32,
+        state: G2dIdentityVerificationState.bindingVerified,
+        decision: G2dIdentityBindingRecord.decisionUserRejected,
+      ),
+      throwsFormatException,
+    );
+  });
+
+  test('unknown unrelated keys stay ignored so a newer build stays readable', () {
+    final G2dIdentityBindingRecord decoded = G2dIdentityBindingRecord.fromMap(
+      <String, Object?>{
+        'version': 1,
+        'identityFingerprint': identityA,
+        'exchangeFingerprint': 'cc' * 32,
+        'state': 'bindingInvalid',
+        'decision': 'user_rejected',
+        'someFutureField': <String, Object?>{'nested': true},
+      },
+    );
+
+    expect(decoded.isUserRejected, isTrue);
+    expect(decoded.decision, G2dIdentityBindingRecord.decisionUserRejected);
+    expect(decoded.toMap().containsKey('someFutureField'), isFalse,
+        reason: 'unknown keys are not copied forward');
+  });
 }
 
 class _Keys {

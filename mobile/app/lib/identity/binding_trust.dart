@@ -17,14 +17,15 @@ import 'key_binding.dart';
 /// * [bindingInvalid] means the bytes did not verify. It is not a softer [unverified]: a
 ///   binding that fails its own signature must never be presented as merely unproven.
 ///
-///   **Known limitation, deliberately not changed here:** the same value also carries a
-///   user's rejection of a peer, so a stored record cannot say which of the two happened
-///   in general. In a *peer* record it has one producer —
-///   `G2dPeerBindingRepository.reject` — because peer imports refuse an unverified
-///   binding rather than storing it, and the peer store refuses to load a record whose
-///   pinned binding does not verify. Splitting the vocabulary into a cryptographic
-///   verdict and a human decision is left to a separately approved change, because it
-///   would alter the names this record stores.
+///   **A person's refusal reuses this value and names itself in a separate field.** A
+///   peer record that a person refused carries this state *and*
+///   [G2dIdentityBindingRecord.decisionUserRejected] in its `decision` field, so the two
+///   histories are told apart without renaming a state: a record whose bytes failed to
+///   verify has no decision. The field is optional and additive, and a record without it
+///   — every record written before it existed — is still read as this state and treated
+///   conservatively, as a refusal. No free text is ever read to infer a rejection, and no
+///   state name changed, so an older build ignores the extra key rather than failing to
+///   read the whole peer document.
 enum G2dIdentityVerificationState {
   unverified,
   bindingVerified,
@@ -67,8 +68,11 @@ class G2dBindingStateError implements Exception {
 /// without the other.
 ///
 /// Format version 1, strict decode: an unknown state, an unknown version, an invalid
-/// fingerprint shape, or an acceptance without the facts acceptance requires is a
-/// [FormatException], never a repaired record.
+/// fingerprint shape, an unknown [decision], a decision attached to any state other than
+/// [G2dIdentityVerificationState.bindingInvalid], or an acceptance without the facts
+/// acceptance requires is a [FormatException], never a repaired record. Keys this record
+/// does not know are ignored, which is what lets a newer build add one without making an
+/// older one unable to read the document.
 class G2dIdentityBindingRecord {
   G2dIdentityBindingRecord({
     required this.identityFingerprint,
@@ -78,6 +82,7 @@ class G2dIdentityBindingRecord {
     this.stateChangedAtMillis,
     this.acceptedAtMillis,
     this.reason,
+    this.decision,
   }) {
     if (!G2dIdentityRecord.isValidFingerprint(identityFingerprint)) {
       throw const FormatException('Invalid identity fingerprint.');
@@ -99,6 +104,20 @@ class G2dIdentityBindingRecord {
         throw const FormatException('An accepted binding needs a user acceptance reason.');
       }
     }
+    if (decision != null) {
+      // Strict on both halves: a value this build does not define cannot be guessed at,
+      // and a decision only makes sense on the one state a refusal is stored as. A
+      // *missing* decision is not an error — that is every record written before the
+      // field existed, and it stays readable and stays refused.
+      if (decision != decisionUserRejected) {
+        throw const FormatException('Unknown identity binding decision.');
+      }
+      if (state != G2dIdentityVerificationState.bindingInvalid) {
+        throw const FormatException(
+          'A binding decision needs a binding-invalid record.',
+        );
+      }
+    }
   }
 
   static const int formatVersion = 1;
@@ -108,6 +127,14 @@ class G2dIdentityBindingRecord {
 
   /// Reason recorded when a user accepts a changed identity after re-checking it.
   static const String reasonUserAcceptedIdentityChange = 'user_accepted_identity_change';
+
+  /// The only decision this record defines today: a person refused this peer here.
+  ///
+  /// A separate value under a separate key rather than a sixth state name, because the
+  /// state vocabulary is what an older build parses: an unknown *state* string makes
+  /// [_stateFromName] throw and the whole peer document unreadable, while an unknown
+  /// extra key is ignored. A downgrade therefore keeps every record it could read before.
+  static const String decisionUserRejected = 'user_rejected';
 
   final String identityFingerprint;
   final String exchangeFingerprint;
@@ -120,7 +147,24 @@ class G2dIdentityBindingRecord {
   final int? acceptedAtMillis;
   final String? reason;
 
+  /// The decision a person recorded about this binding, or null when none was recorded.
+  ///
+  /// Null is not "nobody disagreed": it is "this record does not say", which includes
+  /// every record written before this field existed. [decisionUserRejected] is the only
+  /// value, and it is valid only alongside
+  /// [G2dIdentityVerificationState.bindingInvalid] — a refusal keeps the pinned
+  /// fingerprints as evidence and is not a verdict about a signature. Nothing infers a
+  /// decision from [reason] or from any other text.
+  final String? decision;
+
   bool get isAccepted => state == G2dIdentityVerificationState.acceptedByUser;
+
+  /// True only when a refusal was explicitly recorded, as opposed to a record that merely
+  /// carries [G2dIdentityVerificationState.bindingInvalid].
+  ///
+  /// Callers that decide whether a peer stays refused must ask
+  /// `G2dPeerEntry.isRejected`, which also covers the older records this getter cannot.
+  bool get isUserRejected => decision == decisionUserRejected;
 
   /// True only for an accepted record whose fingerprints are exactly [identity] and
   /// [exchange]. Used before any later session is allowed to treat this peer as known.
@@ -135,6 +179,7 @@ class G2dIdentityBindingRecord {
     int? stateChangedAtMillis,
     int? acceptedAtMillis,
     String? reason,
+    String? decision,
   }) =>
       G2dIdentityBindingRecord(
         identityFingerprint: identityFingerprint ?? this.identityFingerprint,
@@ -145,6 +190,7 @@ class G2dIdentityBindingRecord {
         stateChangedAtMillis: stateChangedAtMillis ?? this.stateChangedAtMillis,
         acceptedAtMillis: acceptedAtMillis ?? this.acceptedAtMillis,
         reason: reason ?? this.reason,
+        decision: decision ?? this.decision,
       );
 
   /// The user accepted this verified binding after comparing it out of band.
@@ -201,6 +247,9 @@ class G2dIdentityBindingRecord {
         if (stateChangedAtMillis != null) 'stateChangedAtMillis': stateChangedAtMillis,
         if (acceptedAtMillis != null) 'acceptedAtMillis': acceptedAtMillis,
         if (reason != null) 'reason': reason,
+        // Written only when it exists, so a record without a decision serializes to
+        // exactly the bytes it always did.
+        if (decision != null) 'decision': decision,
       };
 
   static G2dIdentityBindingRecord fromMap(Object? value) {
@@ -222,10 +271,12 @@ class G2dIdentityBindingRecord {
     final Object? accepted = value['acceptedAtMillis'];
     final Object? reason = value['reason'];
     final Object? previous = value['previousIdentityFingerprint'];
+    final Object? decision = value['decision'];
     if ((changed != null && (changed is! int || changed <= 0)) ||
         (accepted != null && (accepted is! int || accepted <= 0)) ||
         (reason != null && reason is! String) ||
-        (previous != null && previous is! String)) {
+        (previous != null && previous is! String) ||
+        (decision != null && decision is! String)) {
       throw const FormatException('Invalid identity binding record fields.');
     }
     return G2dIdentityBindingRecord(
@@ -236,6 +287,9 @@ class G2dIdentityBindingRecord {
       stateChangedAtMillis: changed as int?,
       acceptedAtMillis: accepted as int?,
       reason: reason as String?,
+      // The constructor refuses a value this build does not define, and a decision on any
+      // state other than `bindingInvalid`. A missing key stays missing.
+      decision: decision as String?,
     );
   }
 

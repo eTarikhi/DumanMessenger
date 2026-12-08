@@ -274,17 +274,27 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
 
   /// What this record means, said without overclaiming.
   ///
-  /// [G2dIdentityVerificationState.bindingInvalid] is one stored value with two possible
-  /// histories: a signature that failed somewhere else, or a refusal recorded here. In
-  /// this store only `reject()` writes it — `importBinding` refuses an unverified binding
-  /// instead of storing it, and the peer store will not load a record whose pinned
-  /// binding does not verify — so the crypto-invalid reading has no trace in a peer
-  /// record. The sentence therefore describes what this device did, without attributing
-  /// the decision to a person and without asserting anything about a signature.
+  /// Two sentences, because there are two record shapes and they do not make the same
+  /// claim:
+  ///
+  /// * A record that carries [G2dIdentityBindingRecord.decisionUserRejected] says a
+  ///   person refused this peer here, and it says exactly that.
+  /// * A record that is only [G2dIdentityVerificationState.bindingInvalid] — every record
+  ///   written before the decision field existed — cannot say which history produced it,
+  ///   so it gets a neutral sentence: unusable and untrusted, pin kept, no claim about
+  ///   who decided what. Attributing a refusal to a person who may never have made one
+  ///   would be the screen inventing evidence.
+  ///
+  /// Both are refused by the repository ([G2dPeerEntry.isRejected]) and neither shows a
+  /// Reject button, so the wording is the only difference the two shapes get.
   static String _stateText(G2dPeerEntry entry) {
-    if (entry.state == G2dIdentityVerificationState.bindingInvalid) {
+    if (entry.record.isUserRejected) {
       return 'Rejected on this device — not trusted. The pinned fingerprint is kept '
           'as evidence.';
+    }
+    if (entry.state == G2dIdentityVerificationState.bindingInvalid) {
+      return 'This record cannot be used and is not trusted. Its pinned fingerprint is '
+          'kept.';
     }
     return entry.state.label;
   }
@@ -576,7 +586,7 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
                       icon: const Icon(Icons.swap_horiz, size: 18),
                       label: const Text('Trust changed identity'),
                     ),
-                  if (entry.state != G2dIdentityVerificationState.bindingInvalid)
+                  if (!entry.isRejected)
                     TextButton.icon(
                       key: Key('peer-reject-$index'),
                       onPressed: _busy ? null : () => unawaited(_reject(entry)),

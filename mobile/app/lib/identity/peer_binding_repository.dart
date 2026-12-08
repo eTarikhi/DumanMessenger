@@ -80,6 +80,24 @@ class G2dPeerEntry {
         exchange: record.exchangeFingerprint,
       );
 
+  /// True when this device has refused this peer and nothing may reopen it.
+  ///
+  /// Two clauses, both deliberate:
+  ///
+  /// * [G2dIdentityBindingRecord.isUserRejected] names the refusal a record now carries
+  ///   explicitly, so the answer still holds if
+  ///   [G2dIdentityVerificationState.bindingInvalid] ever gains another producer.
+  /// * `state == bindingInvalid` covers the records written before that field existed.
+  ///   Such a record cannot say why it is invalid, and in this store its only historical
+  ///   producer was [G2dPeerBindingRepository.reject], so the conservative reading — a
+  ///   refusal — is the one that cannot silently reopen a peer. It is also what makes the
+  ///   rejected-entry exemption in the peer store keep reading those documents.
+  ///
+  /// This is the single predicate for "may not be imported, trusted or rejected again".
+  bool get isRejected =>
+      state == G2dIdentityVerificationState.bindingInvalid ||
+      record.isUserRejected;
+
   G2dPeerEntry _with({
     required G2dIdentityBindingRecord record,
     G2dKeyBinding? binding,
@@ -186,12 +204,14 @@ class G2dInMemoryPeerBindingStore implements G2dPeerBindingStore {
 /// turn a refusal back into a pending decision. There is deliberately no un-reject here;
 /// reconsidering a peer would be a separate, explicit workflow.
 ///
-/// [G2dIdentityVerificationState.bindingInvalid] is the stored shape of that refusal.
-/// Inside a *peer* record it has exactly one producer — [reject] — because
+/// A refusal is stored as [G2dIdentityVerificationState.bindingInvalid] **plus**
+/// [G2dIdentityBindingRecord.decisionUserRejected] in the record's `decision` field, both
+/// written by [reject] in one save. The state keeps its old meaning for the records that
+/// predate that field: inside a *peer* record its only producer has been [reject] —
 /// [importBinding] refuses an unverified binding instead of storing it, and the peer
-/// store requires the pinned binding of every record to verify before it loads. So a
-/// `bindingInvalid` peer record is evidence of a decision made on this device, not a
-/// verdict about a signature.
+/// store requires the pinned binding of every record to verify before it loads — so a
+/// bare `bindingInvalid` peer record is still read as a refusal. [G2dPeerEntry.isRejected]
+/// is the one place that decision is made, and it answers yes for both shapes.
 class G2dPeerBindingRepository {
   G2dPeerBindingRepository({required this.store, int Function()? nowMillis})
       : _nowMillis = nowMillis ?? _systemMillis;
@@ -289,9 +309,10 @@ class G2dPeerBindingRepository {
     }
 
     final G2dPeerEntry existing = peers[index];
-    if (existing.state == G2dIdentityVerificationState.bindingInvalid) {
+    if (existing.isRejected) {
       // Terminal: no write, no state change, and the same binding is not "a duplicate"
-      // either — it is a peer this device already refused once.
+      // either — it is a peer this device already refused once, whether the record says
+      // so with a decision or predates the field and carried only the state.
       return G2dPeerImportResult(
         status: G2dPeerImportStatus.peerPreviouslyRejected,
         entry: existing,
@@ -346,6 +367,11 @@ class G2dPeerBindingRepository {
   Future<G2dPeerEntry> trust(String identityFingerprint) async {
     final (List<G2dPeerEntry> peers, int index) = await _require(identityFingerprint);
     final G2dPeerEntry entry = peers[index];
+    if (entry.isRejected) {
+      // Named before the state check so the refusal is the stated reason, and so a
+      // rejected record is refused even if it somehow arrives in another state.
+      throw const G2dBindingStateError('cannot trust a peer rejected on this device');
+    }
     if (entry.state != G2dIdentityVerificationState.bindingVerified) {
       throw G2dBindingStateError('cannot trust a peer in state ${entry.state.name}');
     }
@@ -383,9 +409,11 @@ class G2dPeerBindingRepository {
   Future<G2dPeerEntry> reject(String identityFingerprint) async {
     final (List<G2dPeerEntry> peers, int index) = await _require(identityFingerprint);
     final G2dPeerEntry entry = peers[index];
-    if (entry.state == G2dIdentityVerificationState.bindingInvalid) {
+    if (entry.isRejected) {
       // Already rejected. Re-writing would move the recorded time of a decision that has
-      // not changed, and would be a storage write with nothing to say.
+      // not changed, and would be a storage write with nothing to say. In the legacy case
+      // it would also backfill a decision the stored record was never written with, which
+      // is a migration, not a decision — the record stays as it is and keeps refusing.
       return entry;
     }
     final G2dPeerEntry rejected = entry._with(
@@ -396,6 +424,10 @@ class G2dPeerBindingRepository {
         previousIdentityFingerprint: entry.record.identityFingerprint,
         stateChangedAtMillis: _nowMillis(),
         reason: 'rejected_by_user',
+        // The whole point of the field: this state was reached by a person's refusal on
+        // this device, and the record now says so. Written in the same save as the state,
+        // so there is no instant in which one exists without the other.
+        decision: G2dIdentityBindingRecord.decisionUserRejected,
       ),
       clearObserved: true,
     );
