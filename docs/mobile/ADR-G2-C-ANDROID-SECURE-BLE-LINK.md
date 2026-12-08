@@ -72,6 +72,23 @@ Therefore **no cryptographic library or protocol is selected**. Before implement
 
 The current version-1 frame and fragment codecs perform strict bounds/order/length validation and reject malformed, duplicated, out-of-order, truncated, or expired reassembly. They have no cryptographic authentication, direction/session binding, or replay protection. Test frames are accepted only at the isolated G2-C transport callback, which currently discards them rather than forwarding to any application or production messaging. This is transport plumbing only, not a secure data plane.
 
+### Inbound frame pipe and Dart link session (Increment 6, source only)
+
+Inbound frames reach Dart on a dedicated additive EventChannel `com.dumanmessenger/g2c/frames` as
+typed events `{role, type, counter, payload}`. The status channel and its schema are unchanged, and a
+payload never enters the status map, the diagnostic log, or any string. The native counter is
+per-connection and diagnostics-only; it is not replay protection. Dart re-validates role, type
+(1..255), counter and payload (≤512 bytes) itself, keeps the bytes private in a single-consumer
+stream, and surfaces a rejection as an explicit stream error rather than a silent drop. The Dart link
+session (`lib/link/g2d_link_session.dart`) is a local lifecycle record only: `idle → connecting →
+linkUp → serviceReady → framesFlowing → closed/failed`, a 128-bit CSPRNG identifier per connection
+that is never reused, received/sent counters without payload retention, and teardown on disconnect,
+pause, or protocol error. `authenticated` is permanently false, and no peer record, key material,
+key derivation or trust decision is read, written or implied. Pause/hidden cancels the frame
+subscription and closes the session; resume opens a fresh pipe and a fresh session. No handshake, key
+agreement, encryption, replay protection or message path exists, and no gate moves. Nothing in this
+increment was compiled or executed in the agent environment.
+
 ## Alternatives rejected
 
 - Trust-on-first-discovery: rejected; Bluetooth addresses and service UUIDs are unauthenticated and can be spoofed.

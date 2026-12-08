@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:duman_messenger/ble/g2c_ble_bridge.dart';
 import 'package:duman_messenger/ble/g2c_ble_status.dart';
+import 'package:duman_messenger/ble/g2c_frame_channel.dart';
 import 'package:duman_messenger/screens/g2c_ble_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -530,6 +532,150 @@ void main() {
     expect(_sendButton(tester).onPressed, isNull);
   });
 
+  testWidgets('the local link session starts idle and explicitly unauthenticated',
+      (tester) async {
+    final api = _FakeG2cBleApi(_status());
+    addTearDown(api.close);
+
+    await tester.pumpWidget(MaterialApp(home: G2cBleScreen(bridge: api)));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('Link session (local, Dart-owned)'), findsOneWidget);
+    expect(find.text('NOT AUTHENTICATED — NOT ENCRYPTED'), findsOneWidget);
+    expect(
+      _text(tester, const Key('g2c-session-state')),
+      'Idle — no local session',
+    );
+    expect(_text(tester, const Key('g2c-session-id')), 'None');
+    expect(_text(tester, const Key('g2c-session-received')), '0');
+    expect(_text(tester, const Key('g2c-session-sent')), '0');
+    // The pre-existing honest rows are unchanged.
+    expect(find.text('No — protocol not implemented'), findsOneWidget);
+    expect(find.text('No — trust ceremony/storage not implemented'), findsOneWidget);
+    expect(find.text('Authenticated: Yes'), findsNothing);
+    expect(find.textContaining('Authenticated — Yes'), findsNothing);
+  });
+
+  testWidgets('received frames advance the local session counters', (tester) async {
+    final api = _FakeG2cBleApi(
+      _status(state: G2cLinkState.connecting, activeRole: 'client'),
+    );
+    addTearDown(api.close);
+
+    await tester.pumpWidget(MaterialApp(home: G2cBleScreen(bridge: api)));
+    await tester.pumpAndSettle();
+    expect(_text(tester, const Key('g2c-session-state')),
+        'Connecting — unauthenticated');
+
+    api.publish(_status(
+      state: G2cLinkState.connectedUnauthenticated,
+      activeRole: 'client',
+    ));
+    await tester.pumpAndSettle();
+    expect(_text(tester, const Key('g2c-session-state')), 'Link up — unauthenticated');
+
+    api.publish(_status(state: G2cLinkState.serviceReady, activeRole: 'client'));
+    await tester.pumpAndSettle();
+    expect(_text(tester, const Key('g2c-session-state')),
+        'Service ready — unauthenticated');
+    final id = _text(tester, const Key('g2c-session-id'));
+    expect(RegExp(r'^[0-9a-f]{32}$').hasMatch(id), isTrue);
+
+    api.pushFrame(_frame(type: 7, counter: 1));
+    await tester.pumpAndSettle();
+    api.pushFrame(_frame(type: 8, counter: 2));
+    await tester.pumpAndSettle();
+
+    expect(
+      _text(tester, const Key('g2c-session-state')),
+      'Frames flowing — unauthenticated, unencrypted',
+    );
+    expect(_text(tester, const Key('g2c-session-received')), '2');
+    expect(_text(tester, const Key('g2c-session-id')), id);
+    expect(find.text('Last frame type'), findsOneWidget);
+    expect(find.text('8'), findsOneWidget);
+    // Frames are transport evidence only: no row may claim authentication.
+    expect(find.text('No — protocol not implemented'), findsOneWidget);
+  });
+
+  testWidgets('a frame with no local session fails closed and is shown',
+      (tester) async {
+    final api = _FakeG2cBleApi(_status());
+    addTearDown(api.close);
+
+    await tester.pumpWidget(MaterialApp(home: G2cBleScreen(bridge: api)));
+    await tester.pumpAndSettle();
+
+    api.pushFrame(_frame(counter: 1));
+    await tester.pumpAndSettle();
+
+    expect(_text(tester, const Key('g2c-session-state')), 'Failed');
+    expect(_text(tester, const Key('g2c-session-failure')), 'frame_without_session');
+    expect(_text(tester, const Key('g2c-session-received')), '0');
+  });
+
+  testWidgets('leaving the foreground closes the session and cancels the frame pipe',
+      (tester) async {
+    final api = _FakeG2cBleApi(
+      _status(state: G2cLinkState.serviceReady, activeRole: 'client'),
+    );
+    addTearDown(api.close);
+
+    await tester.pumpWidget(MaterialApp(home: G2cBleScreen(bridge: api)));
+    await tester.pumpAndSettle();
+    expect(api.hasFrameListener, isTrue);
+    expect(api.framePipeCount, 1);
+    final pausedId = _text(tester, const Key('g2c-session-id'));
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pumpAndSettle();
+
+    expect(_text(tester, const Key('g2c-session-state')), 'Closed');
+    expect(_text(tester, const Key('g2c-session-end')), 'foreground_required');
+    expect(api.hasFrameListener, isFalse);
+    expect(api.operations, contains('disconnect'));
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+
+    // The resumed screen listens on a fresh pipe and shows no stale identifier.
+    expect(api.framePipeCount, 2);
+    expect(api.hasFrameListener, isTrue);
+    expect(_text(tester, const Key('g2c-session-id')), 'None');
+    expect(_text(tester, const Key('g2c-session-received')), '0');
+
+    api.publish(_status(state: G2cLinkState.connecting, activeRole: 'client'));
+    await tester.pumpAndSettle();
+    final nextId = _text(tester, const Key('g2c-session-id'));
+    expect(nextId, isNot('None'));
+    expect(nextId, isNot(pausedId));
+  });
+
+  testWidgets('a frame-pipe error tears the session down with a visible code',
+      (tester) async {
+    final api = _FakeG2cBleApi(
+      _status(state: G2cLinkState.serviceReady, activeRole: 'client'),
+    );
+    addTearDown(api.close);
+
+    await tester.pumpWidget(MaterialApp(home: G2cBleScreen(bridge: api)));
+    await tester.pumpAndSettle();
+
+    api.pushFrame(_frame(counter: 1));
+    await tester.pumpAndSettle();
+    expect(_text(tester, const Key('g2c-session-received')), '1');
+
+    // A counter regression is a protocol fault: the session must stop counting.
+    api.pushFrame(_frame(counter: 1));
+    await tester.pumpAndSettle();
+
+    expect(_text(tester, const Key('g2c-session-state')), 'Failed');
+    expect(_text(tester, const Key('g2c-session-failure')), 'frame_counter_regression');
+    expect(_text(tester, const Key('g2c-session-received')), '1');
+  });
+
+
 
 }
 
@@ -603,14 +749,22 @@ class _FakeG2cBleApi implements G2cBleApi {
   final List<String> operations = <String>[];
   final StreamController<G2cBleStatus> _controller =
       StreamController<G2cBleStatus>.broadcast();
+  final StreamController<G2cLinkFrame> _frameController =
+      StreamController<G2cLinkFrame>.broadcast();
+  int framePipeCount = 0;
 
   void publish(G2cBleStatus next) {
     status = next;
     _controller.add(next);
   }
 
+  void pushFrame(G2cLinkFrame frame) => _frameController.add(frame);
+
+  bool get hasFrameListener => _frameController.hasListener;
+
   void close() {
     unawaited(_controller.close());
+    unawaited(_frameController.close());
   }
 
   @override
@@ -640,6 +794,12 @@ class _FakeG2cBleApi implements G2cBleApi {
   @override
   Future<G2cBleStatus> disconnect() async {
     operations.add('disconnect');
+    // The native side answers a disconnect with a disconnected snapshot.
+    status = _status(
+      state: G2cLinkState.disconnected,
+      activeRole: status.activeRole,
+      transportOutcome: G2cTransportOutcome.disconnected,
+    );
     return status;
   }
 
@@ -669,4 +829,19 @@ class _FakeG2cBleApi implements G2cBleApi {
 
   @override
   Stream<G2cBleStatus> watchStatus() => _controller.stream;
+
+  @override
+  Stream<G2cLinkFrame> watchFrames() {
+    framePipeCount += 1;
+    return _frameController.stream;
+  }
 }
+
+G2cLinkFrame _frame({int type = 7, int counter = 1}) => decodeG2cLinkFrame(
+      <String, Object?>{
+        'role': 'client',
+        'type': type,
+        'counter': counter,
+        'payload': Uint8List.fromList(<int>[1, 2, 3, 4]),
+      },
+    );

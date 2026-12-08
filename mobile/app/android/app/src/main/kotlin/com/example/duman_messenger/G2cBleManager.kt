@@ -18,6 +18,12 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
     companion object {
         const val METHOD_CHANNEL = "com.dumanmessenger/g2c/methods"
         const val EVENT_CHANNEL = "com.dumanmessenger/g2c/events"
+
+        /**
+         * Inbound frame pipe. Separate from [EVENT_CHANNEL] so payload bytes travel as
+         * typed binary events and never inside the status map or a diagnostic string.
+         */
+        const val FRAME_CHANNEL = "com.dumanmessenger/g2c/frames"
         private const val PERMISSION_REQUEST_CODE = 7253
 
         /** Bounded hex preview only; a received test payload is never forwarded anywhere. */
@@ -51,6 +57,29 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
     private var lastPermissionNames: List<String> = emptyList()
     private var activityResumed = false
     private var sink: EventChannel.EventSink? = null
+
+    // Scope A: inbound frames only, delivered as typed events. There is no queue: with
+    // no Dart listener attached a frame is dropped, exactly like the status preview.
+    private var frameSink: EventChannel.EventSink? = null
+
+    // Per-connection ordering/diagnostics counter. It is NOT replay protection.
+    private var frameSequence = 0
+
+    /** Dedicated stream handler: a shared handler would overwrite the status sink. */
+    private val frameHandler = object : EventChannel.StreamHandler {
+        override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
+            frameSink = events
+            frameSequence = 0
+        }
+
+        override fun onCancel(arguments: Any?) {
+            frameSink = null
+            frameSequence = 0
+        }
+    }
+
+    val frameStreamHandler: EventChannel.StreamHandler get() = frameHandler
+
     private var link: G2cGattLink? = null
     private var server: G2cGattServer? = null
     private var discovery: G2cBleDiscovery? = null
@@ -233,6 +262,9 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
         link = null
         server?.stop()
         server = null
+        // Both roles are closed, so no frame can arrive; the next connection starts
+        // its own counter series.
+        frameSequence = 0
         status = G2cLinkSnapshot(G2cLinkState.DISCONNECTED, "foreground_required")
         recordOutcome("disconnected", "foreground_required")
         sink?.success(statusMap())
@@ -253,6 +285,10 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
         discovery?.clear()
         discovery = null
         sink = null
+        // Frame delivery stops with the engine: the pipe is closed, not left open.
+        frameSink?.endOfStream()
+        frameSink = null
+        frameSequence = 0
         status = G2cLinkSnapshot()
     }
 
@@ -353,6 +389,11 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
 
     private fun publishSnapshot(role: String, next: G2cLinkSnapshot) {
         status = next
+        if (next.state == G2cLinkState.CONNECTED_UNAUTHENTICATED) {
+            // Per-connection counter series: a new connection never continues the
+            // numbering of a previous one.
+            frameSequence = 0
+        }
         outcomeForError(next.errorCode)?.let { recordOutcome(it, next.errorCode) }
         recordEvent(
             "${role}_state",
@@ -420,11 +461,43 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
         lastReceivedPreview =
             frame.payload.take(RECEIVED_PREVIEW_BYTES).joinToString("") { "%02x".format(it) } +
             if (size > RECEIVED_PREVIEW_BYTES) "…" else ""
+        // Deliver a copy to Dart first: the original is zeroed below and a listener
+        // must never observe a recycled buffer. Nothing is logged and nothing is
+        // buffered when no listener is attached.
+        deliverFrame(role, frame)
         frame.payload.fill(0)
         receivedFrameCount = (receivedFrameCount + 1).coerceAtMost(Int.MAX_VALUE - 1)
         recordOutcome("received", null)
         recordEvent("frame_received", "role=$role,type=${frame.type},bytes=$size")
         sink?.success(statusMap())
+    }
+
+    /**
+     * Forwards one already validated inbound frame as a typed event. Payload bytes are
+     * carried only here, as binary data; they are never logged, never put in the status
+     * map, and never retained by the manager.
+     */
+    private fun deliverFrame(role: String, frame: G2cGattProtocol.Frame) {
+        val events = frameSink ?: return
+        frameSequence = if (frameSequence >= Int.MAX_VALUE - 1) 1 else frameSequence + 1
+        try {
+            events.success(
+                mapOf(
+                    "role" to role,
+                    "type" to frame.type,
+                    "counter" to frameSequence,
+                    "payload" to frame.payload.copyOf(),
+                ),
+            )
+        } catch (error: RuntimeException) {
+            // A failed delivery must not break the BLE callback; report the failure
+            // without any payload content.
+            frameSink = null
+            recordEvent(
+                "frame_delivery_failed",
+                "role=$role,error=${error.javaClass.simpleName}",
+            )
+        }
     }
 
     private fun resetReceiveDiagnostics() {
@@ -435,6 +508,7 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
         lastReceivedType = null
         lastReceivedBytes = null
         lastReceivedPreview = null
+        frameSequence = 0
     }
 
     private fun outcomeForError(code: String?): String? = when {

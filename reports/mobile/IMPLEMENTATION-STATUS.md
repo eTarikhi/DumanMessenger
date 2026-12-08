@@ -1,12 +1,53 @@
 # Implementation status — simulator, security, and Flutter workstreams
 
-**Current update:** 2026-11-09 (G2-D device evidence audit and test isolation)
-**Previous updates:** 2026-11-09 (G2-D Android Keystore adapter and encrypted identity storage), 2026-11-09 (G2-D security hardening and trust remediation), 2026-11-09 (G2-D architecture + identity/trust foundation), 2026-11-09 (G2-C validation), 2026-11-09 (G2-D security plan)
+**Current update:** 2026-11-09 (Increment 6: inbound frame pipe and Dart link session)
+**Previous updates:** 2026-11-09 (G2-D device evidence audit and test isolation), 2026-11-09 (G2-D Android Keystore adapter and encrypted identity storage), 2026-11-09 (G2-D security hardening and trust remediation), 2026-11-09 (G2-D architecture + identity/trust foundation), 2026-11-09 (G2-C validation), 2026-11-09 (G2-D security plan)
 **Superseded sections below:** 2026-11-08 (G1 shared source) and 2026-11-05 (no-source baseline). Where an older section says that no Flutter app, Android host, or device evidence exists, the 2026-11-09 update governs.
 **Branch:** `arena/94329f0d-dumanmessenger` (active)
 **Historical G0 snapshot tested/reviewed:** `a1f1916981c2244a2f8664573b66afbd5a2659b4` (empty checkpoint over `bdf719cf88205f944187cb79b8288264a56c13bd`)
 
-## Current update (2026-11-09, latest) — G2-D device evidence audit and test isolation
+## Current update (2026-11-09, latest) — Increment 6: inbound frame pipe and Dart link session
+
+Scope: an additive native EventChannel for inbound frames, a strict Dart frame pipe, a Dart-owned
+link session record and its screen surface. **No handshake, key agreement, encryption, peer
+authentication or messaging change; no Increment 6B; no gate passed; no PR.** Source only in this
+environment: `flutter analyze`, `flutter test`, APK builds and any device check were **not** run
+here (no Dart/Flutter/JDK/Android SDK/device). The owner runs them on Windows.
+
+- **Native (Kotlin).** New `com.dumanmessenger/g2c/frames` EventChannel with its own
+  `EventChannel.StreamHandler` (`G2cBleManager.FRAME_CHANNEL`, `frameStreamHandler`), registered in
+  `MainActivity` and released in `onDestroy`. Each inbound frame that already passed the existing
+  type/512-byte validation is delivered as `{role, type, counter, payload}` with a **copied** byte
+  array; the retained buffer is still zeroed immediately afterwards. Nothing is logged, nothing is
+  queued (no listener ⇒ the frame is dropped), the status channel/schema and the diagnostic ring are
+  unchanged, and the per-connection counter resets on a new connection, on role start, on pause and
+  on release. The counter is ordering/diagnostics only — **not** replay protection.
+- **Dart pipe (`lib/ble/g2c_frame_channel.dart`).** Strict decode of role/type/counter/payload with
+  independent bounds (type 1..255, payload ≤512 bytes), binary-safe copy, payload withheld from
+  `toString`, single-consumer stream, malformed/oversized events surfaced as typed
+  `G2cFrameChannelException` stream errors (never silently dropped, and never closing the pipe by
+  itself), and cancellation that detaches the native listener.
+- **Session (`lib/link/g2d_link_session.dart`).** `idle → connecting → linkUp → serviceReady →
+  framesFlowing → closed/failed`; a 128-bit CSPRNG identifier per connection that is never reused
+  (asserted across reconnect and pause/resume); received/sent counters with no payload retention;
+  forward-only transitions; teardown on disconnect, pause, protocol error and frame-pipe error;
+  duplicate lifecycle events are idempotent; `authenticated` is permanently false; no peer record,
+  key material, identity storage or key derivation is read, written or implied.
+- **UI (`lib/screens/g2c_ble_screen.dart`).** New "Link session (local, Dart-owned)" card showing
+  session state, local session id, received/sent counters, last frame type/counter, failure and end
+  reason, plus the fixed label `NOT AUTHENTICATED — NOT ENCRYPTED`. Permission remediation, controls,
+  diagnostics and the existing honest rows are unchanged; no payload bytes, addresses, keys or
+  fingerprints are displayed.
+- **Lifecycle.** Pause/hidden/detached cancels the frame subscription first, then closes the session
+  and disconnects. Resume drops the closed record, opens a fresh frame pipe and refreshes status
+  without reconnecting. The foreground-only BLE policy is unchanged.
+- **Tests.** Added `test/g2c_frame_channel_test.dart` (9 tests) and
+  `test/g2d_link_session_test.dart` (15 tests); `test/g2c_ble_screen_test.dart` grows from 16 to 21
+  tests, with the fake bridge gaining `watchFrames()`/`pushFrame()`. **Not executed here.**
+- **Not gained:** authentication, encryption, E2EE, forward secrecy, replay protection, trust, or
+  message delivery. A decoded frame proves transport activity only.
+
+## Previous update (2026-11-09) — G2-D device evidence audit and test isolation
 
 Scope: audit the runtime evidence behind the Keystore adapter, isolate the device suite from real
 identity data, and make the device measurements retrievable. **No feature, no G2-C, routing or UI

@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'g2c_ble_status.dart';
+import 'g2c_frame_channel.dart';
 
 const String g2cBleMethodChannelName = 'com.dumanmessenger/g2c/methods';
 const String g2cBleEventChannelName = 'com.dumanmessenger/g2c/events';
@@ -18,6 +19,10 @@ abstract interface class G2cBleApi {
   Future<G2cBleStatus> openPermissionSettings();
   Future<G2cBleStatus> sendTestFrame(int type, List<int> payload);
   Stream<G2cBleStatus> watchStatus();
+
+  /// Inbound frames only. Each call opens a fresh single-consumer subscription;
+  /// a cancelled subscription must be replaced by another call, never re-listened.
+  Stream<G2cLinkFrame> watchFrames();
 }
 
 /// Android G2-C bridge. Discovery references are process-local opaque tokens,
@@ -104,6 +109,10 @@ class G2cBleBridge implements G2cBleApi {
           ),
         );
   }
+
+  @override
+  Stream<G2cLinkFrame> watchFrames() =>
+      G2cFrameChannel(isAndroid: _isAndroid).frames;
 
   Future<G2cBleStatus> _invoke(String method, [Map<String, Object?>? args]) async {
     if (!_isAndroid) {

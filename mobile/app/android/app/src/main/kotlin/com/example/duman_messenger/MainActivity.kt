@@ -21,6 +21,7 @@ class MainActivity : FlutterActivity() {
     private var g2cBleManager: G2cBleManager? = null
     private var g2cMethodChannel: MethodChannel? = null
     private var g2cEventChannel: EventChannel? = null
+    private var g2cFrameEventChannel: EventChannel? = null
 
     private var identityChannel: MethodChannel? = null
 
@@ -67,6 +68,12 @@ class MainActivity : FlutterActivity() {
             flutterEngine.dartExecutor.binaryMessenger,
             G2cBleManager.EVENT_CHANNEL,
         ).also { channel -> channel.setStreamHandler(g2cManager) }
+        // Inbound frames get their own channel and their own handler, so the frame
+        // sink can never overwrite the status sink.
+        g2cFrameEventChannel = EventChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            G2cBleManager.FRAME_CHANNEL,
+        ).also { channel -> channel.setStreamHandler(g2cManager.frameStreamHandler) }
 
         // G2-D identity: Keystore-backed protection facts and encrypted storage.
         // Only the record payload and non-secret facts cross this channel; see
@@ -172,11 +179,13 @@ class MainActivity : FlutterActivity() {
         g2cBleManager?.onDestroy()
         g2cMethodChannel?.setMethodCallHandler(null)
         g2cEventChannel?.setStreamHandler(null)
+        g2cFrameEventChannel?.setStreamHandler(null)
         identityChannel?.setMethodCallHandler(null)
 
         g2cBleManager = null
         g2cMethodChannel = null
         g2cEventChannel = null
+        g2cFrameEventChannel = null
         identityChannel = null
         bleDiagnosticManager = null
         bleMethodChannel = null

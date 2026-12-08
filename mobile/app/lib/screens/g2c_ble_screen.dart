@@ -5,13 +5,18 @@ import 'package:flutter/material.dart';
 
 import '../ble/g2c_ble_bridge.dart';
 import '../ble/g2c_ble_status.dart';
+import '../ble/g2c_frame_channel.dart';
+import '../link/g2d_link_session.dart';
 import '../widgets/app_page_body.dart';
 
 /// Android G2-C transport controls. This screen never establishes trust or security.
 class G2cBleScreen extends StatefulWidget {
-  const G2cBleScreen({super.key, this.bridge});
+  const G2cBleScreen({super.key, this.bridge, this.session});
 
   final G2cBleApi? bridge;
+
+  /// Optional session injection for tests; production uses the default session.
+  final G2dLinkSession? session;
 
   @override
   State<G2cBleScreen> createState() => _G2cBleScreenState();
@@ -19,7 +24,10 @@ class G2cBleScreen extends StatefulWidget {
 
 class _G2cBleScreenState extends State<G2cBleScreen> with WidgetsBindingObserver {
   late final G2cBleApi _bridge = widget.bridge ?? G2cBleBridge();
+  late final G2dLinkSession _session = widget.session ?? G2dLinkSession();
+  late final bool _ownsSession = widget.session == null;
   late final StreamSubscription<G2cBleStatus> _subscription;
+  StreamSubscription<G2cLinkFrame>? _frames;
   final TextEditingController _testPayload = TextEditingController();
   G2cBleStatus _status = const G2cBleStatus(
     state: G2cLinkState.disconnected,
@@ -41,7 +49,34 @@ class _G2cBleScreenState extends State<G2cBleScreen> with WidgetsBindingObserver
         'native_service_unavailable',
       )),
     );
+    _session.addListener(_onSessionChanged);
+    _subscribeFrames();
     unawaited(_refresh());
+  }
+
+  void _onSessionChanged() {
+    if (!mounted || _disposed) return;
+    setState(() {});
+  }
+
+  /// Opens one inbound frame subscription. A cancelled subscription is never
+  /// re-listened: the bridge hands out a fresh single-consumer pipe per call.
+  void _subscribeFrames() {
+    if (_frames != null || _disposed) return;
+    _frames = _bridge.watchFrames().listen(
+      _session.onFrame,
+      onError: _session.onFrameError,
+    );
+  }
+
+  Future<void> _cancelFrames() async {
+    final subscription = _frames;
+    _frames = null;
+    try {
+      await subscription?.cancel();
+    } catch (_) {
+      // Native EventChannel cancellation remains the cleanup fallback.
+    }
   }
 
   @override
@@ -50,12 +85,25 @@ class _G2cBleScreenState extends State<G2cBleScreen> with WidgetsBindingObserver
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
       if (_status.permissionState != G2cRuntimePermissionState.requesting) {
-        unawaited(_stopForLifecycle());
+        unawaited(_teardownForLifecycle());
       }
     } else if (state == AppLifecycleState.resumed) {
       // Refresh actual native state; never restart a scan, server, or connection automatically.
+      // The frame pipe is re-subscribed so a resumed screen never writes into the
+      // torn-down session's counters, and the closed record is dropped so a ready
+      // link cannot resurrect the old identifier.
+      _session.onLifecycleResumed();
+      _subscribeFrames();
       unawaited(_refresh());
     }
+  }
+
+  /// Leaving the foreground ends the local session: the pipe is cancelled first so
+  /// no frame can land in a session that is about to close, then BLE is released.
+  Future<void> _teardownForLifecycle() async {
+    await _cancelFrames();
+    _session.onLifecyclePaused();
+    await _stopForLifecycle();
   }
 
   @override
@@ -64,6 +112,10 @@ class _G2cBleScreenState extends State<G2cBleScreen> with WidgetsBindingObserver
     WidgetsBinding.instance.removeObserver(this);
     _testPayload.dispose();
     unawaited(_subscription.cancel());
+    unawaited(_cancelFrames());
+    _session.removeListener(_onSessionChanged);
+    _session.close(reason: 'screen_disposed');
+    if (_ownsSession) _session.dispose();
     // Native EventChannel cancellation also cleans up, but issue explicit teardown as defense in depth.
     unawaited(_disconnectForDispose());
     super.dispose();
@@ -71,6 +123,8 @@ class _G2cBleScreenState extends State<G2cBleScreen> with WidgetsBindingObserver
 
   void _accept(G2cBleStatus value) {
     if (!mounted || _disposed) return;
+    // Every transport fact feeds the local session before the UI is rebuilt.
+    _session.onStatus(value);
     setState(() {
       _status = value;
       _loading = false;
@@ -87,11 +141,7 @@ class _G2cBleScreenState extends State<G2cBleScreen> with WidgetsBindingObserver
         'native_service_unavailable',
       );
     }
-    if (!mounted || _disposed) return;
-    setState(() {
-      _status = value;
-      _loading = false;
-    });
+    _accept(value);
   }
 
   Future<void> _disconnectForDispose() async {
@@ -104,16 +154,13 @@ class _G2cBleScreenState extends State<G2cBleScreen> with WidgetsBindingObserver
 
   Future<void> _stopForLifecycle() async {
     try {
-      final value = await _bridge.disconnect();
-      if (mounted && !_disposed) setState(() => _status = value);
+      _accept(await _bridge.disconnect());
     } catch (_) {
       // The native Activity also tears down G2-C on pause. Do not claim a live state here.
-      if (mounted && !_disposed) {
-        setState(() => _status = G2cBleStatus.unavailable(
-          G2cLinkState.channelUnavailable,
-          'lifecycle_cleanup_unavailable',
-        ));
-      }
+      _accept(G2cBleStatus.unavailable(
+        G2cLinkState.channelUnavailable,
+        'lifecycle_cleanup_unavailable',
+      ));
     }
   }
 
@@ -236,6 +283,17 @@ class _G2cBleScreenState extends State<G2cBleScreen> with WidgetsBindingObserver
         G2cLinkState.channelUnavailable => 'Native BLE service unavailable',
       };
 
+  String _sessionLabel(G2dLinkSessionState state) => switch (state) {
+        G2dLinkSessionState.idle => 'Idle — no local session',
+        G2dLinkSessionState.connecting => 'Connecting — unauthenticated',
+        G2dLinkSessionState.linkUp => 'Link up — unauthenticated',
+        G2dLinkSessionState.serviceReady => 'Service ready — unauthenticated',
+        G2dLinkSessionState.framesFlowing =>
+          'Frames flowing — unauthenticated, unencrypted',
+        G2dLinkSessionState.closed => 'Closed',
+        G2dLinkSessionState.failed => 'Failed',
+      };
+
   String _discoveryLabel(G2cDiscoveryState state) => switch (state) {
         G2cDiscoveryState.idle => 'Stopped',
         G2cDiscoveryState.scanning => 'Scanning in foreground',
@@ -261,6 +319,7 @@ class _G2cBleScreenState extends State<G2cBleScreen> with WidgetsBindingObserver
     // Honest role capability: never assume a device supports both BLE roles.
     final serverRoleBlocked = _status.advertiserAvailable == false;
     final clientRoleBlocked = _status.scannerAvailable == false;
+    final session = _session.snapshot;
     return Scaffold(
       appBar: AppBar(title: const Text('G2-C BLE — TEST ONLY')),
       body: AppPageBody(
@@ -424,6 +483,69 @@ class _G2cBleScreenState extends State<G2cBleScreen> with WidgetsBindingObserver
               ]),
             ]),
             const SizedBox(height: 12),
+            _section('Link session (local, Dart-owned)', [
+              Container(
+                key: const Key('g2c-session-notice'),
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                color: Theme.of(context).colorScheme.errorContainer,
+                child: const Text(
+                  'NOT AUTHENTICATED — NOT ENCRYPTED',
+                  textAlign: TextAlign.center,
+                ),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Local lifecycle record only. The session id is generated on this device, is '
+                'not a secret, and is never sent to the peer. Frame counters count decoded '
+                'inbound frames and locally queued test frames; they are ordering and '
+                'diagnostics values, not replay protection.',
+              ),
+              const SizedBox(height: 8),
+              _row(
+                'Session state',
+                _sessionLabel(session.state),
+                valueKey: const Key('g2c-session-state'),
+              ),
+              _row(
+                'Session id (local)',
+                session.sessionId ?? 'None',
+                valueKey: const Key('g2c-session-id'),
+              ),
+              _row(
+                'Session frames received',
+                '${session.framesReceived}',
+                valueKey: const Key('g2c-session-received'),
+              ),
+              _row(
+                'Session frames sent (queued)',
+                '${session.framesSent}',
+                valueKey: const Key('g2c-session-sent'),
+              ),
+              if (session.lastFrameType != null)
+                _row('Last frame type', '${session.lastFrameType}'),
+              if (session.lastFrameCounter != null)
+                _row('Last frame counter', '${session.lastFrameCounter}'),
+              if (session.failureCode != null)
+                _row(
+                  'Session failure',
+                  session.failureCode!,
+                  valueKey: const Key('g2c-session-failure'),
+                ),
+              if (session.closeReason != null)
+                _row(
+                  'Session ended',
+                  session.closeReason!,
+                  valueKey: const Key('g2c-session-end'),
+                ),
+              const SizedBox(height: 6),
+              const Text(
+                'A live session, a received frame, or a matching counter proves transport '
+                'activity only. This build implements no handshake, no key agreement, no '
+                'encryption, and no peer authentication.',
+              ),
+            ]),
+            const SizedBox(height: 12),
             _section('Connection diagnostics', [
               const Text(
                 'Bounded event log from Android. A connection is only a transport event: '
@@ -522,7 +644,14 @@ class _G2cBleScreenState extends State<G2cBleScreen> with WidgetsBindingObserver
       );
       return;
     }
-    await _operation(() => _bridge.sendTestFrame(1, bytes));
+    await _operation(() async {
+      final result = await _bridge.sendTestFrame(1, bytes);
+      if (result.errorCode == null && result.operationError == null) {
+        // Local queueing only: this is not delivery or security evidence.
+        _session.noteFrameSent();
+      }
+      return result;
+    });
   }
 
   Widget _section(String title, List<Widget> children) => Card(
