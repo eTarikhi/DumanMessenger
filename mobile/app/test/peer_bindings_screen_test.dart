@@ -385,6 +385,9 @@ void main() {
 
     expect(textOf(tester, const Key('peer-generation-0')), 'Binding generation 2');
     expect(find.byKey(const Key('peer-previous-0')), findsOneWidget);
+    expect((await repository.list()).single.state,
+        G2dIdentityVerificationState.acceptedByUser,
+        reason: 'the accepted change is what the card is describing');
   });
 }
 

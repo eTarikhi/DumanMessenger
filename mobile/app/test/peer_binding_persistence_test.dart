@@ -160,21 +160,44 @@ void main() {
     expect(rejected.binding.toBytes(), peer.binding.toBytes(), reason: 'evidence kept');
     expect(rejected.isTrusted, isFalse);
 
-    // Rejecting a *change* keeps the old pin and keeps naming the refused key, so the
-    // store must still read it back rather than call it inconsistent.
+    // Rejection is terminal: the peer's own next rotation is refused, not reviewed.
     final _Peer rotated = await _makePeer(13, exchangeBase: 71, generation: 2,
         previous: peer.binding);
+    expect(
+      (await repository.importBinding(rotated.binding.toBase64Url())).status,
+      G2dPeerImportStatus.peerPreviouslyRejected,
+    );
+
+    final G2dPeerEntry stillRejected = (await relaunchedStore().load()).single;
+    expect(stillRejected.state, G2dIdentityVerificationState.bindingInvalid);
+    expect(stillRejected.binding.toBytes(), peer.binding.toBytes());
+    expect(stillRejected.observedBinding, isNull);
+    expect(stillRejected.isTrusted, isFalse);
+  });
+
+  test('rejecting a pending change keeps the old pin and still loads', () async {
+    // Only a rejection made while a change is waiting produces this shape: the record
+    // names the refused exchange key while the pin stays on the old one. The store's
+    // consistency check has to read that back rather than call it a damaged record.
+    final _Peer first = await _makePeer(61);
+    final _Peer rotated = await _makePeer(61, exchangeBase: 67, generation: 2,
+        previous: first.binding);
+    final G2dPeerEntry imported =
+        (await repository.importBinding(first.binding.toBase64Url())).entry!;
     expect(
       (await repository.importBinding(rotated.binding.toBase64Url())).status,
       G2dPeerImportStatus.identityChanged,
     );
     await repository.reject(imported.identityFingerprint);
 
-    final G2dPeerEntry afterChange = (await relaunchedStore().load()).single;
-    expect(afterChange.state, G2dIdentityVerificationState.bindingInvalid);
-    expect(afterChange.binding.toBytes(), peer.binding.toBytes());
-    expect(afterChange.observedBinding, isNull);
-    expect(afterChange.isTrusted, isFalse);
+    final G2dPeerEntry rejected = (await relaunchedStore().load()).single;
+    expect(rejected.state, G2dIdentityVerificationState.bindingInvalid);
+    expect(rejected.binding.toBytes(), first.binding.toBytes(), reason: 'pin kept');
+    expect(rejected.record.exchangeFingerprint,
+        await rotated.binding.exchangeKeyFingerprint(),
+        reason: 'the record still names the refused key');
+    expect(rejected.observedBinding, isNull);
+    expect(rejected.isTrusted, isFalse);
   });
 
   test('a damaged document fails closed and is never replaced', () async {
