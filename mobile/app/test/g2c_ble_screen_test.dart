@@ -636,6 +636,14 @@ void main() {
     final pausedId = session.snapshot.sessionId;
     expect(pausedId, isNotNull);
 
+    // Simulate the transition the platform really sends. ServicesBinding generates every
+    // intermediate state (services/binding.dart `_generateStateTransitions`), while
+    // AppLifecycleListener - held by the payload TextField's EditableText
+    // (widgets/editable_text.dart:3320) - asserts on illegal jumps
+    // (widgets/app_lifecycle_listener.dart:222-270). resumed -> paused is illegal too,
+    // so the way out of the foreground is driven in full as well.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
 
     // The foreground transition must not wait for the frame-cancel future to settle, so
@@ -659,6 +667,11 @@ void main() {
     expect(api.hasFrameListener, isFalse);
     expect(api.operations, contains('disconnect'));
 
+    // The only legal way back is paused -> hidden -> inactive -> resumed
+    // (services/binding.dart:361-382 and widgets/app_lifecycle_listener.dart). Sending
+    // `resumed` straight after `paused` trips the AppLifecycleListener assertion.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pumpAndSettle();
 
