@@ -308,7 +308,11 @@ class G2cTwoDeviceInstrumentedTest {
             scanner.stop("scan_timeout")
             marker("role=central phase=scan-empty attempt=$attempt")
         }
-        fail(
+        // JUnit's `fail(String)` is declared `void`, so Kotlin sees it as returning Unit and cannot
+        // know that it never returns. A function that must produce a value therefore has to end in
+        // a throwing expression; `Assert.fail` throws exactly this type, so the failure is reported
+        // identically.
+        throw AssertionError(
             "no G2-C advertiser was discovered after $DISCOVERY_ATTEMPTS attempts. Start the peripheral " +
                 "role first and keep both devices within about a metre. On API 23..30 scanning also " +
                 "needs Location granted AND Location services enabled. ${diagnostics()} " +
