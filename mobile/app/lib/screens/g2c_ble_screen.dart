@@ -98,12 +98,22 @@ class _G2cBleScreenState extends State<G2cBleScreen> with WidgetsBindingObserver
     }
   }
 
-  /// Leaving the foreground ends the local session: the pipe is cancelled first so
-  /// no frame can land in a session that is about to close, then BLE is released.
+  /// Leaving the foreground ends the local session.
+  ///
+  /// The frame pipe is cancelled first so no frame can land in a session that is about
+  /// to close: [_cancelFrames] drops the subscription and calls `cancel()` synchronously,
+  /// before it returns the future it awaits.
+  ///
+  /// That future is awaited *last* on purpose. A stream cancellation may complete
+  /// asynchronously, and a broadcast subscription's `cancel()` returns an already-completed
+  /// future that belongs to the root zone, so awaiting it first would let a slow (or
+  /// never-settling) cancellation defer the session close and the disconnect request. The
+  /// foreground-only policy must take effect as soon as the lifecycle observer runs.
   Future<void> _teardownForLifecycle() async {
-    await _cancelFrames();
+    final cancellation = _cancelFrames();
     _session.onLifecyclePaused();
     await _stopForLifecycle();
+    await cancellation;
   }
 
   @override

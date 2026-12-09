@@ -637,11 +637,20 @@ void main() {
     expect(pausedId, isNotNull);
 
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+
+    // The foreground transition must not wait for the frame-cancel future to settle, so
+    // the latch, the close and the disconnect request are all recorded by the time the
+    // lifecycle observer returns - before any pump.
+    expect(session.isBackgrounded, isTrue);
+    expect(session.snapshot.state, G2dLinkSessionState.closed);
+    expect(session.snapshot.closeReason, 'foreground_required');
+    expect(api.hasFrameListener, isFalse);
+    expect(api.operations, contains('disconnect'));
+
     await tester.pumpAndSettle();
 
-    // Flutter stops producing frames before lifecycle observers run, so a paused
-    // widget cannot repaint. The lifecycle guarantees are asserted on the session
-    // record and the frame pipe instead of on stale rendered text.
+    // A paused widget cannot repaint, so the lifecycle guarantees stay asserted on the
+    // session record and the frame pipe instead of on stale rendered text.
     expect(session.isBackgrounded, isTrue);
     expect(session.snapshot.state, G2dLinkSessionState.closed);
     expect(session.snapshot.closeReason, 'foreground_required');
