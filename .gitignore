@@ -30,6 +30,10 @@ sim/mesh_sim/build/
 # local CI run artifacts (tool/ci/): captures, not deliverables
 artifacts/ci/*
 
+# Two-device BLE validation runs (scripts/validate-ble-two-device.ps1): per-run stdout, stderr,
+# logcat and summary captures. Run logs, not deliverables — the verdict belongs in docs/11.
+artifacts/ble-two-device/*
+
 
 
 # Python bytecode (created by py_compile / imports; never a deliverable)

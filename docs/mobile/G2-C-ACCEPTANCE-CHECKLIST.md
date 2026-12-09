@@ -64,6 +64,20 @@ None of these block the transport-scope acceptance recorded above; each one stre
 - [ ] Redacted logcat for one full connect → service ready → test frame → disconnect cycle.
 - [ ] Whether the workflow was repeated after a cold app restart, and after backgrounding and returning.
 
+### Two-device automated runner (`scripts/validate-ble-two-device.ps1`)
+
+The native two-device instrumentation test (`G2cTwoDeviceInstrumentedTest`, increment 7B) is driven by one command on Windows against two phones attached to the same machine:
+
+```powershell
+.\scripts\validate-ble-two-device.ps1
+```
+
+Defaults are the owner's pair — central `5203ee08c035835d` (SM-G610F, API 27), peripheral `RF8M209BVXY` (SM-G970F) — and every default is overridable (`-CentralSerial`, `-PeripheralSerial`, `-CentralModel`, `-PeripheralModel`, `-CentralApiLevel`, `-AdbPath`, `-AppApk`, `-TestApk`, `-ReadinessTimeoutSeconds`, `-TestTimeoutSeconds`). `-DryRun` prints the planned adb commands and contacts no device; `-SkipInstall` assumes both APKs are already installed.
+
+The runner verifies adb, both serials and their `device` state, models and API levels, Bluetooth state, the API 27 Location requirement on the scanning device (and never changes it), and the declared-plus-required runtime permissions per role and API level. It installs with `adb install -r` (application data preserved), starts the peripheral role first, waits for the real `role=peripheral phase=server-start` marker instead of a fixed sleep, then starts the central, captures each device's instrumentation output and logcat separately under `artifacts/ble-two-device/<yyyyMMdd-HHmmss>/` (git-ignored), and requires the exact per-role success markers — both directions, `late_frames=0`, `send_refused=true` — plus `OK (1 test)` from both instrumentations. A missing marker, assertion failure, crash, timeout, unexpected `INAPPLICABLE` or disconnect exits nonzero.
+
+This runner has **not** been executed yet: not in the agent workspace, which has no phone, adb or Android SDK, and not on the owner's pair as of this commit. Until it is run there and its `summary.txt` and both logcats are attached, the two-device result stays class C (the owner-reported manual run recorded in §3).
+
 ## 5. Acceptance gate ledger
 
 Transport-scope gates (these are what the owner's validation now covers):
