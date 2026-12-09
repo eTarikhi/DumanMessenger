@@ -1,0 +1,630 @@
+package com.example.duman_messenger.g2c
+
+import android.Manifest
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.example.duman_messenger.G2cBleDiscovery
+import com.example.duman_messenger.G2cFragmentation
+import com.example.duman_messenger.G2cGattLink
+import com.example.duman_messenger.G2cGattProtocol
+import com.example.duman_messenger.G2cGattServer
+import com.example.duman_messenger.G2cLinkSnapshot
+import com.example.duman_messenger.G2cLinkState
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Assume
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** G2-C frame type used by this test. Validation framing only; the value carries no meaning. */
+private const val FRAME_TYPE = 1
+
+/** The protocol payload ceiling, so the reassembly round cannot fit in a single fragment. */
+private const val LARGE_PAYLOAD_BYTES = 512
+
+/**
+ * Real two-device G2-C transport test. TEST-ONLY: no production code is involved, imported or
+ * changed, and no identity, Keystore, binding, peer, conversation or message store is touched.
+ *
+ * One role per device, selected by an instrumentation argument:
+ *
+ * ```text
+ * adb -s <peripheral-serial> shell am instrument -w -r -e g2cRole peripheral \
+ *     -e class com.example.duman_messenger.g2c.G2cTwoDeviceInstrumentedTest#peripheralServesAndExchangesFrames \
+ *     com.example.duman_messenger.test/androidx.test.runner.AndroidJUnitRunner
+ * adb -s <central-serial> shell am instrument -w -r -e g2cRole central \
+ *     -e class com.example.duman_messenger.g2c.G2cTwoDeviceInstrumentedTest#centralConnectsAndExchangesFrames \
+ *     com.example.duman_messenger.test/androidx.test.runner.AndroidJUnitRunner
+ * ```
+ *
+ * Start the peripheral first (it advertises), then the central. Without the argument both tests
+ * skip, so a plain `connectedDebugAndroidTest` run can never silently execute both roles on every
+ * attached device.
+ *
+ * The exchange is a strict ping-pong, so exactly one message is in flight at a time, and it is
+ * started by the central on purpose: the peripheral publishes `SERVICE_READY` while answering the
+ * CCCD write, which is *before* the central's `onDescriptorWrite` moves it to `SERVICE_READY`, and
+ * the central's `onCharacteristicChanged` drops anything that arrives before that state. A
+ * peripheral-first frame would therefore be a race, not a test.
+ *
+ * 1. central   -> peripheral  small (5 bytes)
+ * 2. peripheral -> central    small (5 bytes)
+ * 3. central   -> peripheral  512 bytes
+ * 4. peripheral -> central    512 bytes
+ * 5. central closes; the peripheral waits for that disconnect before stopping its server.
+ *
+ * The peripheral waits for the central's close on purpose: the central only closes after it has
+ * verified the last message, so the disconnect is a deterministic end of the exchange. Stopping the
+ * server any earlier would race the final notification against `cancelConnection`.
+ *
+ * The 5-byte warm-up fits in one fragment even at the mandatory ATT MTU of 23 (11 bytes of payload
+ * per fragment), so round 1 is MTU-independent by construction. Fragmentation in rounds 3 and 4 is
+ * mandatory, not optional: the largest protocol frame is [G2cGattProtocol.MAX_FRAME_BYTES] bytes,
+ * the ATT value ceiling is 514 bytes (MTU 517 minus the 3-byte ATT header) and
+ * [G2cFragmentation.split] reserves [G2cFragmentation.HEADER_BYTES] of that for its own fragment
+ * header, so one fragment can never carry more than 505 bytes. A 512-byte payload is therefore
+ * reassembled from at least two fragments at *every* supported MTU.
+ *
+ * Fragment counts for the 516-byte frame, from `(mtu - 3) - 9` bytes per piece:
+ *
+ * ```text
+ * MTU  23  ->  11-byte pieces -> 47 fragments   (the mandatory ATT default, if negotiation fails)
+ * MTU 247  -> 235-byte pieces ->  3 fragments   (what the client requests)
+ * MTU 517  -> 505-byte pieces ->  2 fragments   (the ceiling both classes coerce to)
+ * ```
+ *
+ * All three stay inside `G2cFragmentation.MAX_FRAGMENTS` (192) and the 15 s transport/assembly
+ * timeouts, so the test does not depend on negotiation succeeding.
+ *
+ * What a pass proves: bytes crossed a real BLE link in both directions and were reassembled
+ * exactly. What it never proves: identity, authentication, encryption, replay protection or
+ * delivery guarantees. `G2cLinkSnapshot.isAuthenticated` is asserted false throughout, and no
+ * marker ever contains payload bytes.
+ */
+@RunWith(AndroidJUnit4::class)
+class G2cTwoDeviceInstrumentedTest {
+
+    private val context: Context by lazy { ApplicationProvider.getApplicationContext<Context>() }
+
+    private val snapshots = CopyOnWriteArrayList<G2cLinkSnapshot>()
+    private val frames = CopyOnWriteArrayList<ReceivedFrame>()
+    private val events = CopyOnWriteArrayList<String>()
+    private val signal = Signal()
+
+    /** Frames that arrive after teardown began. Must stay empty. */
+    private val lateFrames = AtomicInteger(0)
+    private val closedFlag = AtomicBoolean(false)
+
+    /** Index of the next inbound frame expected by the ping-pong sequence. */
+    private var receivedIndex = 0
+
+    private var server: G2cGattServer? = null
+    private var link: G2cGattLink? = null
+    private var discovery: G2cBleDiscovery? = null
+
+    @Before
+    fun resetRecorders() {
+        snapshots.clear()
+        frames.clear()
+        events.clear()
+        receivedIndex = 0
+        lateFrames.set(0)
+        closedFlag.set(false)
+    }
+
+    @After
+    fun releaseTransport() {
+        closedFlag.set(true)
+        link?.close()
+        link = null
+        server?.stop()
+        server = null
+        discovery?.clear()
+        discovery = null
+    }
+
+    // --- roles ---------------------------------------------------------------------------
+
+    @Test
+    fun peripheralServesAndExchangesFrames() {
+        runRole(Role.PERIPHERAL) { runPeripheral() }
+    }
+
+    @Test
+    fun centralConnectsAndExchangesFrames() {
+        runRole(Role.CENTRAL) { runCentral() }
+    }
+
+    private fun runRole(role: Role, body: () -> Unit) {
+        val requested = requestedRole()
+        if (requested == null) {
+            marker("role=${role.arg} RESULT=INAPPLICABLE reason=no_role_argument")
+            // An ordinary connectedDebugAndroidTest run must not start a half-pair.
+            Assume.assumeTrue(
+                "Needs -e $ROLE_ARGUMENT ${Role.PERIPHERAL.arg}|${Role.CENTRAL.arg}; " +
+                    "this class is driven by two devices, not by connectedDebugAndroidTest.",
+                false,
+            )
+            return
+        }
+        assertEquals("g2cRole does not match this test method", role.arg, requested)
+        marker("role=${role.arg} phase=start sdk=${Build.VERSION.SDK_INT}")
+        body()
+    }
+
+    private fun requestedRole(): String? =
+        InstrumentationRegistry.getArguments().getString(ROLE_ARGUMENT)
+
+    // --- peripheral ----------------------------------------------------------------------
+
+    private fun runPeripheral() {
+        requireTransportPreconditions(Role.PERIPHERAL)
+        val gattServer = G2cGattServer(
+            context = context,
+            onState = ::onState,
+            onFrame = ::onFrame,
+            onEvent = ::onEvent,
+        )
+        server = gattServer
+        marker("role=peripheral phase=server-start")
+        if (!gattServer.start()) {
+            val last = snapshots.lastOrNull()
+            val code = last?.errorCode ?: "unknown"
+            if (code == "advertiser_unavailable" || last?.state == G2cLinkState.UNSUPPORTED) {
+                // A capability limit is not a transport failure; report it as its own outcome.
+                marker("role=peripheral RESULT=INAPPLICABLE capability=$code")
+                Assume.assumeTrue(
+                    "This device cannot act as a GATT peripheral ($code). That is a hardware/stack " +
+                        "capability limit, not a transport failure.",
+                    false,
+                )
+                return
+            }
+            fail("peripheral GATT server did not start: state=${last?.state} error=$code; ${diagnostics()}")
+        }
+        awaitReady("a connected client with an enabled subscription", SUBSCRIBE_TIMEOUT_MS)
+        assertTrue("server reports no connected peer", gattServer.hasConnectedPeer)
+        assertTrue("server reports no enabled subscription", gattServer.isSubscriptionReady)
+        assertFalse("transport reported authentication", snapshots.lastOrNull()?.isAuthenticated ?: false)
+        marker("role=peripheral phase=subscribed authenticated=false")
+
+        // Round 1: the central opens, so the peripheral replies into a definitely-ready central.
+        awaitFrame("small", smallPayload(Role.CENTRAL), FRAME_TIMEOUT_MS)
+        val smallOut = smallPayload(Role.PERIPHERAL)
+        sendWhenIdle("small", SEND_TIMEOUT_MS) { gattServer.sendFrame(FRAME_TYPE, smallOut) }
+        marker("role=peripheral frame=small direction=out bytes=${smallOut.size}")
+
+        // Round 2: the reassembly case, still one message in flight.
+        awaitFrame("large", largePayload(Role.CENTRAL), LARGE_FRAME_TIMEOUT_MS)
+        val largeOut = largePayload(Role.PERIPHERAL)
+        assertSingleFragmentIsImpossible(largeOut.size)
+        sendWhenIdle("large", SEND_TIMEOUT_MS) { gattServer.sendFrame(FRAME_TYPE, largeOut) }
+        marker(
+            "role=peripheral frame=large direction=out bytes=${largeOut.size} " +
+                "frame_bytes=${largeOut.size + G2cGattProtocol.HEADER_BYTES} fragmented=true",
+        )
+        // The peer must receive the whole message, so let the notification queue drain first.
+        awaitTransportIdle("peripheral") { gattServer.isTransportBusy }
+        // The central closes only after it has received and verified its copy of round 2, so
+        // observing its disconnect is the deterministic end of the exchange: no fragment can still
+        // be in flight toward it. Tearing the server down earlier would race that last delivery.
+        awaitPeerTeardown()
+
+        assertCleanTeardown(Role.PERIPHERAL, gattServer::stop) {
+            gattServer.sendFrame(FRAME_TYPE, byteArrayOf(1))
+        }
+    }
+
+    // --- central -------------------------------------------------------------------------
+
+    private fun runCentral() {
+        requireTransportPreconditions(Role.CENTRAL)
+        val device = discoverPeripheral()
+        val gattLink = G2cGattLink(
+            context = context,
+            onState = ::onState,
+            onMessage = ::onFrame,
+            onEvent = ::onEvent,
+        )
+        link = gattLink
+        marker("role=central phase=connect")
+        assertTrue("GATT connect was refused; ${diagnostics()}", gattLink.connect(device))
+        awaitReady("service ready (service discovery and notification setup)", READY_TIMEOUT_MS)
+        assertEquals(
+            "client reported a state other than SERVICE_READY",
+            G2cLinkState.SERVICE_READY,
+            gattLink.snapshot().state,
+        )
+        assertFalse("transport reported authentication", gattLink.snapshot().isAuthenticated)
+        marker("role=central phase=service-ready authenticated=false")
+
+        // Round 1: MTU-independent by construction (5-byte payload, one fragment at MTU 23).
+        val smallOut = smallPayload(Role.CENTRAL)
+        sendWhenIdle("small", SEND_TIMEOUT_MS) { gattLink.sendFrame(FRAME_TYPE, smallOut) }
+        marker("role=central frame=small direction=out bytes=${smallOut.size}")
+        awaitFrame("small", smallPayload(Role.PERIPHERAL), FRAME_TIMEOUT_MS)
+
+        // Round 2: 512-byte payload, reassembled from at least two fragments.
+        val largeOut = largePayload(Role.CENTRAL)
+        assertSingleFragmentIsImpossible(largeOut.size)
+        sendWhenIdle("large", SEND_TIMEOUT_MS) { gattLink.sendFrame(FRAME_TYPE, largeOut) }
+        marker(
+            "role=central frame=large direction=out bytes=${largeOut.size} " +
+                "frame_bytes=${largeOut.size + G2cGattProtocol.HEADER_BYTES} fragmented=true",
+        )
+        awaitFrame("large", largePayload(Role.PERIPHERAL), LARGE_FRAME_TIMEOUT_MS)
+        // Closing before the outbound queue drains would truncate our own last frame.
+        awaitTransportIdle("central") { gattLink.isTransportBusy }
+
+        assertCleanTeardown(Role.CENTRAL, gattLink::close) {
+            gattLink.sendFrame(FRAME_TYPE, byteArrayOf(1))
+        }
+    }
+
+    private fun discoverPeripheral(): BluetoothDevice {
+        val scanner = G2cBleDiscovery(context = context, onChanged = { signal.notifyChange() })
+        discovery = scanner
+        for (attempt in 1..DISCOVERY_ATTEMPTS) {
+            if (!scanner.start()) {
+                val code = scanner.errorCode ?: "unknown"
+                if (code == "adapter_unavailable" || scanner.state == "unsupported") {
+                    marker("role=central RESULT=INAPPLICABLE capability=$code")
+                    Assume.assumeTrue("This device cannot scan for the G2-C service ($code).", false)
+                    fail("unreachable: assumption should have skipped this test")
+                }
+                fail(
+                    "discovery did not start: state=${scanner.state} error=$code; ${diagnostics()} " +
+                        permissionHint(Role.CENTRAL),
+                )
+            }
+            marker("role=central phase=scan attempt=$attempt")
+            val found = signal.await(DISCOVERY_ATTEMPT_TIMEOUT_MS) { scanner.results().isNotEmpty() }
+            val token = scanner.results().firstOrNull()
+            if (found && token != null) {
+                val device = scanner.take(token)
+                assertNotNull("the discovery token expired before it could be used", device)
+                marker("role=central phase=candidate-found attempt=$attempt")
+                return device!!
+            }
+            scanner.stop("scan_timeout")
+            marker("role=central phase=scan-empty attempt=$attempt")
+        }
+        fail(
+            "no G2-C advertiser was discovered after $DISCOVERY_ATTEMPTS attempts. Start the peripheral " +
+                "role first and keep both devices within about a metre. On API 23..30 scanning also " +
+                "needs Location granted AND Location services enabled. ${diagnostics()} " +
+                permissionHint(Role.CENTRAL),
+        )
+    }
+
+    // --- teardown ------------------------------------------------------------------------
+
+    private fun assertCleanTeardown(role: Role, close: () -> Unit, sendAfterClose: () -> Boolean) {
+        assertFalse(
+            "transport must never report authentication; G2-C has no authenticated state",
+            snapshots.lastOrNull()?.isAuthenticated ?: false,
+        )
+        closedFlag.set(true)
+        close()
+        // Proving the *absence* of late frames needs an observation window. Every other wait in
+        // this test is woken by a real callback or latch; this one is bounded and short.
+        SystemClock.sleep(QUIET_WINDOW_MS)
+        assertEquals("frames were delivered after teardown", 0, lateFrames.get())
+        assertFalse("sendFrame must refuse after teardown", sendAfterClose())
+        marker("role=${role.arg} phase=teardown late_frames=0 send_refused=true")
+        marker("role=${role.arg} RESULT=PASS inbound=${receivedIndex} authenticated=false")
+    }
+
+    // --- transport plumbing ----------------------------------------------------------------
+
+    private fun onState(snapshot: G2cLinkSnapshot) {
+        snapshots.add(snapshot)
+        signal.notifyChange()
+    }
+
+    private fun onFrame(frame: G2cGattProtocol.Frame) {
+        if (closedFlag.get()) {
+            lateFrames.incrementAndGet()
+            return
+        }
+        frames.add(ReceivedFrame(frame.version, frame.type, frame.payload.copyOf()))
+        signal.notifyChange()
+    }
+
+    private fun onEvent(code: String, detail: String?) {
+        if (events.size >= MAX_RECORDED_EVENTS) return
+        events.add(if (detail.isNullOrEmpty()) code else "$code:$detail".take(96))
+        signal.notifyChange()
+    }
+
+    private fun awaitReady(what: String, timeoutMs: Long) {
+        val settled = signal.await(timeoutMs) {
+            val last = snapshots.lastOrNull()
+            last != null && (
+                last.state == G2cLinkState.SERVICE_READY ||
+                    isTerminalFailure(last.state) ||
+                    droppedAfterReady()
+                )
+        }
+        if (snapshots.lastOrNull()?.state?.let(::isTerminalFailure) == true) {
+            fail("$what failed before becoming ready: ${diagnostics()}")
+        }
+        if (droppedAfterReady()) {
+            fail("$what was lost after a transport state was reached: ${diagnostics()}")
+        }
+        if (!settled) fail("timed out after ${timeoutMs}ms waiting for $what; ${diagnostics()}")
+        assertEquals("$what did not end at SERVICE_READY", G2cLinkState.SERVICE_READY, snapshots.lastOrNull()?.state)
+    }
+
+    private fun awaitFrame(what: String, expected: ByteArray, timeoutMs: Long) {
+        val arrived = signal.await(timeoutMs) { frames.size > receivedIndex }
+        if (!arrived) {
+            fail(
+                "no inbound $what frame within ${timeoutMs}ms; expected payload ${expected.size} bytes; " +
+                    diagnostics(),
+            )
+        }
+        val frame = frames[receivedIndex]
+        receivedIndex += 1
+        assertEquals("$what frame version", G2cGattProtocol.VERSION, frame.version)
+        assertEquals("$what frame type", FRAME_TYPE, frame.type)
+        assertEquals("$what frame payload length", expected.size, frame.payload.size)
+        assertArrayEquals("$what frame payload bytes", expected, frame.payload)
+        marker("frame=$what direction=in bytes=${frame.payload.size} match=true")
+    }
+
+    /**
+     * The pair is only a result when both halves run: a peripheral that is still waiting for the
+     * central to close must say so instead of passing on a one-sided run.
+     */
+    private fun awaitPeerTeardown() {
+        val closed = signal.await(PEER_TEARDOWN_TIMEOUT_MS) { droppedAfterReady() }
+        if (!closed) {
+            fail(
+                "the central did not close within ${PEER_TEARDOWN_TIMEOUT_MS}ms. Both roles must run " +
+                    "concurrently on two devices; a one-sided run is not a two-device result. " +
+                    diagnostics(),
+            )
+        }
+        marker("phase=peer-closed")
+    }
+
+    private fun awaitTransportIdle(role: String, busy: () -> Boolean) {
+        val idle = signal.await(DRAIN_TIMEOUT_MS) { !busy() }
+        if (!idle) fail("$role outbound frame did not drain within ${DRAIN_TIMEOUT_MS}ms; ${diagnostics()}")
+    }
+
+    /** A busy queue is retried; a session that has failed stops the retry with the real state. */
+    private fun sendWhenIdle(what: String, timeoutMs: Long, send: () -> Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (send()) return
+            if (snapshots.lastOrNull()?.state?.let(::isTerminalFailure) == true) break
+            SystemClock.sleep(RETRY_INTERVAL_MS)
+        }
+        fail("could not queue the $what frame within ${timeoutMs}ms; ${diagnostics()}")
+    }
+
+    private fun assertSingleFragmentIsImpossible(payloadBytes: Int) {
+        assertEquals(
+            "the reassembly round must use the full protocol payload",
+            G2cGattProtocol.MAX_PAYLOAD_BYTES,
+            payloadBytes,
+        )
+        val frameBytes = payloadBytes + G2cGattProtocol.HEADER_BYTES
+        assertEquals("protocol frame size", G2cGattProtocol.MAX_FRAME_BYTES, frameBytes)
+        // 517 is the coercion ceiling in both G2cGattLink.onMtuChanged and
+        // G2cGattServer.onMtuChanged, so the largest ATT value is 514 bytes and the fragment
+        // header takes nine of those.
+        val largestPiece = (MAX_NEGOTIATED_MTU - ATT_HEADER_BYTES) - G2cFragmentation.HEADER_BYTES
+        assertTrue(
+            "a $frameBytes-byte frame must fragment at every supported MTU; the largest possible " +
+                "single piece is $largestPiece bytes",
+            frameBytes > largestPiece,
+        )
+    }
+
+    // --- preconditions ----------------------------------------------------------------------
+
+    private fun requireTransportPreconditions(role: Role) {
+        assertTrue(
+            "this device reports no BLE feature; the G2-C test transport needs android.hardware.bluetooth_le",
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE),
+        )
+        val missing = requiredPermissions(role).filter { permission ->
+            Build.VERSION.SDK_INT >= 23 &&
+                context.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED
+        }
+        assertTrue(
+            "missing runtime permission(s) ${missing.joinToString(",")}. Grant them without changing " +
+                "app code, then re-run: " + missing.joinToString(" ; ") {
+                    "adb shell pm grant ${context.packageName} $it"
+                },
+            missing.isEmpty(),
+        )
+        val adapter = try {
+            (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+        } catch (_: RuntimeException) {
+            null
+        }
+        assertNotNull("this device exposes no Bluetooth adapter", adapter)
+        val enabled = try {
+            adapter!!.isEnabled
+        } catch (_: SecurityException) {
+            null
+        }
+        assertTrue(
+            "Bluetooth is off or its state is not readable; enable Bluetooth on this device",
+            enabled == true,
+        )
+    }
+
+    /**
+     * Mirrors the operation-scoped mapping in `G2cBleManager`: API 23..30 keeps the legacy
+     * install-time permissions and needs foreground Location only for scanning; API 31+ needs the
+     * three runtime Bluetooth permissions. The test never grants anything and never changes the
+     * production permission logic, so a mismatch still surfaces as `permission_required`.
+     */
+    private fun requiredPermissions(role: Role): List<String> {
+        if (Build.VERSION.SDK_INT < 23) return emptyList()
+        if (Build.VERSION.SDK_INT >= 31) {
+            return when (role) {
+                Role.PERIPHERAL -> listOf(
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                    Manifest.permission.BLUETOOTH_ADVERTISE,
+                )
+                Role.CENTRAL -> listOf(
+                    Manifest.permission.BLUETOOTH_SCAN,
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                )
+            }
+        }
+        return if (role == Role.CENTRAL) listOf(Manifest.permission.ACCESS_FINE_LOCATION) else emptyList()
+    }
+
+    private fun permissionHint(role: Role): String =
+        requiredPermissions(role).joinToString(" ; ") {
+            "adb shell pm grant ${context.packageName} $it"
+        }.ifEmpty { "no runtime permission is required at this API level" }
+
+    // --- reporting --------------------------------------------------------------------------
+
+    private fun marker(line: String) = Log.i(TAG, line.take(MAX_MARKER_CHARS))
+
+    private fun diagnostics(): String {
+        val last = snapshots.lastOrNull()
+        val observed = frames.joinToString(",") { "${it.type}:${it.payload.size}" }.ifEmpty { "none" }
+        val tail = events.takeLast(MAX_REPORTED_EVENTS).joinToString("|").ifEmpty { "none" }
+        return "state=${last?.state ?: "none"} error=${last?.errorCode ?: "none"} " +
+            "frames=[$observed] events=[$tail]"
+    }
+
+    private fun isTerminalFailure(state: G2cLinkState): Boolean =
+        state == G2cLinkState.CONNECTION_FAILED ||
+            state == G2cLinkState.PERMISSION_DENIED ||
+            state == G2cLinkState.UNSUPPORTED ||
+            state == G2cLinkState.TIMED_OUT ||
+            state == G2cLinkState.PROTOCOL_ERROR
+
+    /** A disconnect that follows a real transport state is a failure; the initial one is not. */
+    private fun droppedAfterReady(): Boolean {
+        var reached = false
+        for (snapshot in snapshots) {
+            when (snapshot.state) {
+                G2cLinkState.CONNECTED_UNAUTHENTICATED, G2cLinkState.SERVICE_READY -> reached = true
+                G2cLinkState.DISCONNECTED -> if (reached) return true
+                else -> Unit
+            }
+        }
+        return false
+    }
+
+    private class ReceivedFrame(val version: Int, val type: Int, val payload: ByteArray)
+
+    private companion object {
+        /** Twelve characters: inside the 23-character tag limit that older releases enforce. */
+        const val TAG = "G2cTwoDevice"
+        const val ROLE_ARGUMENT = "g2cRole"
+        const val MAX_NEGOTIATED_MTU = 517
+        const val ATT_HEADER_BYTES = 3
+
+        const val SUBSCRIBE_TIMEOUT_MS = 90_000L
+        const val READY_TIMEOUT_MS = 45_000L
+        const val FRAME_TIMEOUT_MS = 30_000L
+        const val LARGE_FRAME_TIMEOUT_MS = 45_000L
+        const val SEND_TIMEOUT_MS = 30_000L
+        const val DRAIN_TIMEOUT_MS = 30_000L
+        const val DISCOVERY_ATTEMPT_TIMEOUT_MS = 25_000L
+        const val DISCOVERY_ATTEMPTS = 3
+        const val QUIET_WINDOW_MS = 1_500L
+        const val PEER_TEARDOWN_TIMEOUT_MS = 20_000L
+        const val RETRY_INTERVAL_MS = 20L
+
+        const val MAX_RECORDED_EVENTS = 64
+        const val MAX_REPORTED_EVENTS = 6
+        const val MAX_MARKER_CHARS = 200
+    }
+}
+
+/** Explicit roles: one per device, selected by the `g2cRole` instrumentation argument. */
+private enum class Role(val arg: String) {
+    PERIPHERAL("peripheral"),
+    CENTRAL("central"),
+}
+
+/**
+ * Five bytes, so the frame is nine bytes and fits in a single fragment even at MTU 23, where one
+ * fragment carries at most `(23 - 3) - 9 = 11` payload bytes. Round one is therefore independent
+ * of whether MTU negotiation has settled on either side.
+ */
+private fun smallPayload(role: Role): ByteArray = "g2c-${role.arg.first()}".toByteArray(Charsets.UTF_8)
+
+/** Deterministic, role-distinct bytes; 512 is the protocol payload ceiling. */
+private fun largePayload(role: Role): ByteArray {
+    val seed = if (role == Role.PERIPHERAL) 31 else 17
+    val offset = if (role == Role.PERIPHERAL) 7 else 3
+    return ByteArray(LARGE_PAYLOAD_BYTES) { index -> ((index * seed + offset) and 0xFF).toByte() }
+}
+
+/**
+ * Condition wait used by every assertion in this file.
+ *
+ * Wakes on a real transport callback, and re-evaluates at most every 50 ms so conditions that flip
+ * without a callback (the outbound-drain flags) are still observed within a bounded time.
+ */
+private class Signal {
+    private val lock = ReentrantLock()
+    private val changed = lock.newCondition()
+
+    fun notifyChange() {
+        lock.lock()
+        try {
+            changed.signalAll()
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    fun await(timeoutMs: Long, condition: () -> Boolean): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        lock.lock()
+        try {
+            while (!condition()) {
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                if (remaining <= 0L) return false
+                try {
+                    changed.await(minOf(remaining, SLICE_MS), TimeUnit.MILLISECONDS)
+                } catch (interrupted: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw AssertionError("interrupted while waiting for a transport event")
+                }
+            }
+            return true
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private companion object {
+        const val SLICE_MS = 50L
+    }
+}
