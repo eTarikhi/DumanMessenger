@@ -355,8 +355,16 @@ class G2cTwoDeviceInstrumentedTest {
     }
 
     private fun onEvent(code: String, detail: String?) {
-        if (events.size >= MAX_RECORDED_EVENTS) return
-        events.add(if (detail.isNullOrEmpty()) code else "$code:$detail".take(96))
+        val line = if (detail.isNullOrEmpty()) code else "$code:$detail"
+        // Increment 7B-3 diagnostics: mirror every transport event into the per-device logcat
+        // capture (the runner reads it with -s G2cTwoDevice:I). Values are bounded by
+        // construction (statuses, indices, sizes, counts; never payload bytes); the line is
+        // capped. `t=` in the detail is device-local monotonic milliseconds — only same-device
+        // ordering is meaningful, cross-device correlation needs the logcat wall-clock prefix.
+        Log.i(TAG, "event ${line.take(MAX_EVENT_CHARS)}".take(MAX_MARKER_CHARS))
+        if (events.size < MAX_RECORDED_EVENTS) {
+            events.add(line.take(MAX_EVENT_CHARS))
+        }
         signal.notifyChange()
     }
 
@@ -564,7 +572,9 @@ class G2cTwoDeviceInstrumentedTest {
         const val RETRY_INTERVAL_MS = 20L
 
         const val MAX_RECORDED_EVENTS = 64
-        const val MAX_REPORTED_EVENTS = 6
+        /** Failure output carries the MTU/write/timeout events that explain a transport deadline; 6 was too few. */
+        const val MAX_REPORTED_EVENTS = 24
+        const val MAX_EVENT_CHARS = 96
         const val MAX_MARKER_CHARS = 200
     }
 }

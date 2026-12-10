@@ -19,6 +19,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 
 /** G2-C TEST-ONLY peripheral role. It never authenticates or auto-trusts a connected device. */
 internal class G2cGattServer(
@@ -57,6 +58,9 @@ internal class G2cGattServer(
     /** True only after the service is registered and the client subscribed to notifications. */
     val isSubscriptionReady: Boolean get() = serviceAdded && serviceReady && subscribed
     val isTransportBusy: Boolean get() = outbound != null
+    /** Device-local monotonic diagnostic detail; `t=` is milliseconds since device boot. */
+    private fun diag(vararg fields: Pair<String, Any?>): String =
+        G2cDiagnostics.detail(SystemClock.elapsedRealtime(), *fields)
     private val reassembler = G2cFragmentReassembler(
         onComplete = { bytes ->
             try { onFrame(G2cGattProtocol.decode(bytes)) }
@@ -152,16 +156,16 @@ internal class G2cGattServer(
                 fail("service_registration_failed"); return
             }
             serviceAdded = true
-            onEvent("server_service_added", null)
+            onEvent("server_service_added", diag())
             startAdvertising()
         }
 
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             if (server == null) return
-            onEvent("server_connection_callback", "status=$status,state=$newState")
+            onEvent("server_connection_callback", diag("status" to status, "state" to newState))
             if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
                 if (peer == device) {
-                    onEvent("server_client_disconnected", "status=$status")
+                    onEvent("server_client_disconnected", diag("status" to status))
                     resetPeer()
                 }
                 return
@@ -175,11 +179,11 @@ internal class G2cGattServer(
                 // Only reject the new device while the previous peer is really still connected.
                 // A stale reference left by a missed disconnect must not block new connections.
                 if (peerConnected(existing) != false) {
-                    onEvent("server_peer_rejected", "connected_peer_present")
+                    onEvent("server_peer_rejected", diag("reason" to "connected_peer_present"))
                     try { server?.cancelConnection(device) } catch (_: SecurityException) { /* reject extra peer */ }
                     return
                 }
-                onEvent("server_stale_peer_cleared", null)
+                onEvent("server_stale_peer_cleared", diag())
                 resetPeer()
             }
             peer = device
@@ -187,20 +191,46 @@ internal class G2cGattServer(
             subscribed = false
             mtu = 23
             armTimeout(CONNECT_TIMEOUT_MS, "connection_timeout")
-            onEvent("server_client_connected", null)
+            onEvent("server_client_connected", diag())
             publish(null, G2cLinkState.CONNECTED_UNAUTHENTICATED)
         }
 
         override fun onMtuChanged(device: BluetoothDevice, mtuValue: Int) {
+            // This server-side callback carries no status parameter; mtu and peer match are logged.
+            onEvent("server_mtu_changed", diag("mtu" to mtuValue, "peer" to (peer == device)))
             if (peer == device && mtuValue >= 23) mtu = mtuValue.coerceAtMost(517)
         }
 
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
-            if (peer != device || outbound == null ||
-                pendingNotificationIndex == null || pendingNotificationIndex != outboundIndex - 1
-            ) return
+            // Entry is logged BEFORE any guard: callback-not-observed is now distinguishable
+            // from a stale callback (wrong peer/queue state) and from callback-with-error.
+            onEvent(
+                "server_notification_sent",
+                diag(
+                    "status" to status,
+                    "pending" to (pendingNotificationIndex?.toString() ?: "none"),
+                    "index" to outboundIndex,
+                    "queued" to (outbound?.size?.toString() ?: "none"),
+                    "peer" to (peer == device),
+                ),
+            )
+            val staleReason = when {
+                peer != device -> "peer_mismatch"
+                outbound == null -> "no_outbound"
+                pendingNotificationIndex == null -> "no_pending"
+                pendingNotificationIndex != outboundIndex - 1 -> "index_mismatch"
+                else -> null
+            }
+            if (staleReason != null) {
+                onEvent("server_notification_stale", diag("reason" to staleReason))
+                return
+            }
             pendingNotificationIndex = null
-            if (status != BluetoothGatt.GATT_SUCCESS) { abortOutbound("notification_failed"); return }
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                onEvent("server_notification_error", diag("status" to status))
+                abortOutbound("notification_failed"); return
+            }
+            onEvent("server_notification_ok", diag("status" to status, "index" to outboundIndex))
             val active = server ?: return
             armTransportTimeout()
             notifyNext(active, device)
@@ -215,7 +245,17 @@ internal class G2cGattServer(
             val validValue = value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ||
                 value.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)
             val ok = peer == device && expected && !preparedWrite && offset == 0 && validValue
-            onEvent("server_cccd_write_request", "accepted=$ok")
+            onEvent(
+                "server_cccd_write_request",
+                diag(
+                    "ok" to ok,
+                    "rsp" to responseNeeded,
+                    "prep" to preparedWrite,
+                    "off" to offset,
+                    "len" to value.size,
+                    "peer" to (peer == device),
+                ),
+            )
             if (responseNeeded) respond(device, requestId, if (ok) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, offset)
             if (!ok) { fail("protocol_error"); return }
             descriptor.value = value.copyOf()
@@ -223,11 +263,11 @@ internal class G2cGattServer(
             if (subscribed) {
                 serviceReady = true
                 cancelTimeout()
-                onEvent("server_subscription_ready", null)
+                onEvent("server_subscription_ready", diag())
                 publish(null, G2cLinkState.SERVICE_READY)
             } else {
                 serviceReady = false
-                onEvent("server_subscription_disabled", null)
+                onEvent("server_subscription_disabled", diag())
             }
         }
 
@@ -235,10 +275,46 @@ internal class G2cGattServer(
             device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic,
             preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray,
         ) {
-            val valid = peer == device && serviceReady &&
-                characteristic.uuid == G2cGattProtocol.DATA_CHARACTERISTIC_UUID &&
-                !preparedWrite && offset == 0 && value.size <= mtu - 3 &&
-                value.size <= G2cFragmentation.HEADER_BYTES + 514
+            // Entry is logged BEFORE any validation: a silent line means the stack never
+            // delivered the write request to this app.
+            onEvent(
+                "server_write_request",
+                diag(
+                    "rsp" to responseNeeded,
+                    "prep" to preparedWrite,
+                    "off" to offset,
+                    "len" to value.size,
+                    "peer" to (peer == device),
+                    "svcReady" to serviceReady,
+                ),
+            )
+            val peerOk = peer == device
+            val uuidOk = characteristic.uuid == G2cGattProtocol.DATA_CHARACTERISTIC_UUID
+            val notPrepared = !preparedWrite
+            val offsetOk = offset == 0
+            val sizeOk = value.size <= mtu - 3
+            val maxOk = value.size <= G2cFragmentation.HEADER_BYTES + 514
+            val valid = peerOk && serviceReady && uuidOk && notPrepared && offsetOk && sizeOk && maxOk
+            val reason = when {
+                !peerOk -> "peer_mismatch"
+                !serviceReady -> "service_not_ready"
+                !uuidOk -> "wrong_characteristic"
+                !notPrepared -> "prepared_write"
+                !offsetOk -> "offset=$offset"
+                !sizeOk -> "over_mtu"
+                !maxOk -> "over_max"
+                else -> "ok"
+            }
+            onEvent(
+                "server_write_decision",
+                diag(
+                    "ok" to valid,
+                    "reason" to reason,
+                    "rsp" to responseNeeded,
+                    "off" to offset,
+                    "len" to value.size,
+                ),
+            )
             if (responseNeeded) respond(device, requestId, if (valid) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, offset)
             if (!valid) { fail("protocol_error"); return }
             reassembler.accept(value.copyOf(), mtu)
@@ -248,7 +324,7 @@ internal class G2cGattServer(
     private val advertiserCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
             cancelTimeout()
-            onEvent("server_advertising_started", null)
+            onEvent("server_advertising_started", diag())
             // Re-advertising after a disconnect must not clobber a peer that already
             // connected while the advertiser was starting.
             if (peer == null) publish(null, G2cLinkState.DISCONNECTED)
@@ -257,7 +333,7 @@ internal class G2cGattServer(
             if (errorCode == AdvertiseCallback.ADVERTISE_FAILED_ALREADY_STARTED && server != null) {
                 // The stack already advertises this callback; keep the server running.
                 cancelTimeout()
-                onEvent("server_advertising_already_active", null)
+                onEvent("server_advertising_already_active", diag())
                 return
             }
             fail("advertising_failed_$errorCode")
@@ -299,11 +375,13 @@ internal class G2cGattServer(
         return try {
             @Suppress("DEPRECATION")
             val accepted = active.notifyCharacteristicChanged(target, characteristic, false)
+            onEvent("server_notify_call", diag("accepted" to accepted, "index" to outboundIndex, "queued" to fragments.size))
             if (accepted) outboundIndex++ else {
                 abortOutbound("notification_failed")
             }
             accepted
         } catch (_: SecurityException) {
+            onEvent("server_notify_call", diag("accepted" to "security_exception", "index" to outboundIndex))
             pendingNotificationIndex = null
             outbound = null
             fail("permission_required")
@@ -363,11 +441,12 @@ internal class G2cGattServer(
         if (state == null || state == BluetoothProfile.STATE_CONNECTED ||
             state == BluetoothProfile.STATE_CONNECTING
         ) return
-        onEvent("server_peer_lost", "profile_state=$state")
+        onEvent("server_peer_lost", diag("profile_state" to state))
         resetPeer()
     }
 
     private fun fail(code: String) {
+        onEvent("server_failure", diag("code" to code))
         val state = when {
             code.contains("permission") -> G2cLinkState.PERMISSION_DENIED
             code.contains("timeout") -> G2cLinkState.TIMED_OUT
@@ -383,7 +462,19 @@ internal class G2cGattServer(
     private fun publish(error: String?, state: G2cLinkState) = onState(G2cLinkSnapshot(state, error))
     private fun armTimeout(delay: Long, code: String) {
         cancelTimeout()
-        timeout = Runnable { fail(code) }.also { handler.postDelayed(it, delay) }
+        timeout = Runnable {
+            // The pending operation identity is the `code` that armed the timeout.
+            onEvent(
+                "server_timeout_fired",
+                diag(
+                    "code" to code,
+                    "peer" to (peer != null),
+                    "subscribed" to subscribed,
+                    "serviceReady" to serviceReady,
+                ),
+            )
+            fail(code)
+        }.also { handler.postDelayed(it, delay) }
     }
 
     /**
@@ -392,12 +483,32 @@ internal class G2cGattServer(
      */
     private fun armTransportTimeout() {
         cancelTimeout()
-        timeout = Runnable { abortOutbound("notification_not_confirmed") }
+        timeout = Runnable {
+            onEvent(
+                "server_transport_timeout",
+                diag(
+                    "code" to "notification_not_confirmed",
+                    "pendingNotification" to (pendingNotificationIndex?.toString() ?: "none"),
+                    "index" to outboundIndex,
+                    "queued" to (outbound?.size?.toString() ?: "none"),
+                ),
+            )
+            abortOutbound("notification_not_confirmed")
+        }
             .also { handler.postDelayed(it, TRANSPORT_TIMEOUT_MS) }
     }
 
     private fun abortOutbound(code: String) {
         if (server == null) return
+        onEvent(
+            "server_outbound_aborted",
+            diag(
+                "code" to code,
+                "pendingNotification" to (pendingNotificationIndex?.toString() ?: "none"),
+                "index" to outboundIndex,
+                "queued" to (outbound?.size?.toString() ?: "none"),
+            ),
+        )
         outbound = null
         outboundIndex = 0
         pendingNotificationIndex = null

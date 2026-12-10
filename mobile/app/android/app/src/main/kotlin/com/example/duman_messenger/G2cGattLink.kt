@@ -14,6 +14,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -56,6 +57,10 @@ internal class G2cGattLink(
 
     fun snapshot(): G2cLinkSnapshot = snapshot
 
+    /** Device-local monotonic diagnostic detail; `t=` is milliseconds since device boot. */
+    private fun diag(vararg fields: Pair<String, Any?>): String =
+        G2cDiagnostics.detail(SystemClock.elapsedRealtime(), *fields)
+
     val isTransportBusy: Boolean get() = outbound != null
 
     val isClosed: Boolean get() = closed.get()
@@ -73,7 +78,7 @@ internal class G2cGattLink(
         ) return snapshot
         val state = connectionState(active.device) ?: return snapshot
         if (state == BluetoothProfile.STATE_CONNECTED) return snapshot
-        onEvent("client_link_lost", "profile_state=$state")
+        onEvent("client_link_lost", diag("profile_state" to state))
         disconnectFromRemote()
         return snapshot
     }
@@ -105,14 +110,14 @@ internal class G2cGattLink(
         reassembler.clear()
         outbound = null
         outboundIndex = 0
-        onEvent("client_connect_attempt", null)
+        onEvent("client_connect_attempt", diag())
         publish(G2cLinkSnapshot(G2cLinkState.CONNECTING))
         armTimeout(CONNECT_TIMEOUT_MS, "connection_timeout")
         try {
             // This overload exists on API 27; autoConnect=false avoids background connection scans.
             gatt = device.connectGatt(appContext, false, callback, BluetoothDevice.TRANSPORT_LE)
             if (gatt == null) {
-                onEvent("client_connect_failed", "gatt_unavailable")
+                onEvent("client_connect_failed", diag("reason" to "gatt_unavailable"))
                 fail("gatt_unavailable")
             }
         } catch (_: SecurityException) {
@@ -147,7 +152,7 @@ internal class G2cGattLink(
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (closed.get() || this@G2cGattLink.gatt !== gatt) return
-            onEvent("client_connection_callback", "status=$status,state=$newState")
+            onEvent("client_connection_callback", diag("status" to status, "state" to newState))
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 fail("gatt_connection_error_$status")
                 return
@@ -158,13 +163,13 @@ internal class G2cGattLink(
                     // Connected is transport only: the service is not ready until discovery
                     // succeeds and the notifications descriptor write is acknowledged.
                     publish(G2cLinkSnapshot(G2cLinkState.CONNECTED_UNAUTHENTICATED))
-                    onEvent("client_connected", null)
+                    onEvent("client_connected", diag())
                     armTimeout(DISCOVERY_TIMEOUT_MS, "service_discovery_timeout")
                     try {
                         if (!gatt.discoverServices()) {
-                            onEvent("client_service_discovery_start_failed", null)
+                            onEvent("client_service_discovery_start_failed", diag())
                             fail("service_discovery_failed")
-                        } else onEvent("client_service_discovery_started", null)
+                        } else onEvent("client_service_discovery_started", diag())
                     } catch (_: SecurityException) {
                         fail("permission_required")
                     }
@@ -179,7 +184,7 @@ internal class G2cGattLink(
             ) return
             serviceDiscoveryHandled = true
             cancelTimeout()
-            onEvent("client_service_discovery_result", "status=$status")
+            onEvent("client_service_discovery_result", diag("status" to status))
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 fail("service_discovery_failed")
                 return
@@ -189,29 +194,29 @@ internal class G2cGattLink(
             val required = BluetoothGattCharacteristic.PROPERTY_WRITE or
                 BluetoothGattCharacteristic.PROPERTY_NOTIFY
             if (service == null) {
-                onEvent("client_service_missing", null)
+                onEvent("client_service_missing", diag())
                 fail("g2c_service_mismatch")
                 return
             }
             if (characteristic == null) {
-                onEvent("client_characteristic_missing", null)
+                onEvent("client_characteristic_missing", diag())
                 fail("g2c_service_mismatch")
                 return
             }
             if (characteristic.properties and required != required) {
-                onEvent("client_characteristic_invalid", "properties=${characteristic.properties}")
+                onEvent("client_characteristic_invalid", diag("properties" to characteristic.properties))
                 fail("g2c_service_mismatch")
                 return
             }
-            onEvent("client_service_found", null)
+            onEvent("client_service_found", diag())
             val descriptor = characteristic.getDescriptor(G2cGattProtocol.CLIENT_CONFIGURATION_UUID)
             if (descriptor == null) {
-                onEvent("client_cccd_missing", null)
+                onEvent("client_cccd_missing", diag())
                 fail("notification_setup_failed")
                 return
             }
             if (!gatt.setCharacteristicNotification(characteristic, true)) {
-                onEvent("client_cccd_local_enable_failed", null)
+                onEvent("client_cccd_local_enable_failed", diag())
                 fail("notification_setup_failed")
                 return
             }
@@ -236,16 +241,26 @@ internal class G2cGattLink(
                 descriptor.uuid != G2cGattProtocol.CLIENT_CONFIGURATION_UUID || !descriptorWritePending
             ) return
             descriptorWritePending = false
-            onEvent("client_cccd_write_result", "status=$status")
+            onEvent("client_cccd_write_result", diag("status" to status))
             if (status != BluetoothGatt.GATT_SUCCESS) fail("notification_setup_failed")
             else {
                 cancelTimeout()
                 publish(G2cLinkSnapshot(G2cLinkState.SERVICE_READY))
-                try { gatt.requestMtu(247) } catch (_: SecurityException) { fail("permission_required") }
+                try {
+                    // The call site, argument and timing are unchanged; only the result is logged.
+                    val mtuAccepted = gatt.requestMtu(247)
+                    onEvent("client_mtu_request", diag("ret" to mtuAccepted, "mtu" to 247))
+                } catch (_: SecurityException) {
+                    onEvent("client_mtu_request", diag("ret" to "security_exception", "mtu" to 247))
+                    fail("permission_required")
+                }
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            // Callback presence (even before any state guard) is itself the diagnostic: an
+            // absent line means the stack never delivered the MTU result.
+            onEvent("client_mtu_changed", diag("status" to status, "mtu" to mtu))
             if (closed.get() || this@G2cGattLink.gatt !== gatt) return
             if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) negotiatedMtu = mtu.coerceAtMost(517)
             // Negotiation failure safely retains the mandatory ATT default MTU of 23.
@@ -263,13 +278,37 @@ internal class G2cGattLink(
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            if (closed.get() || this@G2cGattLink.gatt !== gatt ||
-                characteristic.uuid != G2cGattProtocol.DATA_CHARACTERISTIC_UUID ||
-                pendingWriteIndex != outboundIndex || outbound == null
-            ) return
+            // Entry is logged BEFORE any guard: callback-not-observed is now distinguishable
+            // from stale callback (wrong instance/uuid/index) and from callback-with-error.
+            onEvent(
+                "client_char_write_entry",
+                diag(
+                    "status" to status,
+                    "pending" to (pendingWriteIndex?.toString() ?: "none"),
+                    "index" to outboundIndex,
+                    "queued" to (outbound?.size?.toString() ?: "none"),
+                    "closed" to closed.get(),
+                ),
+            )
+            val staleReason = when {
+                closed.get() -> "closed"
+                this@G2cGattLink.gatt !== gatt -> "not_our_gatt"
+                characteristic.uuid != G2cGattProtocol.DATA_CHARACTERISTIC_UUID -> "wrong_characteristic"
+                pendingWriteIndex != outboundIndex -> "index_mismatch"
+                outbound == null -> "no_outbound"
+                else -> null
+            }
+            if (staleReason != null) {
+                onEvent("client_char_write_stale", diag("reason" to staleReason))
+                return
+            }
             pendingWriteIndex = null
-            if (status != BluetoothGatt.GATT_SUCCESS) { outbound = null; fail("gatt_write_failed"); return }
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                onEvent("client_char_write_error", diag("status" to status))
+                outbound = null; fail("gatt_write_failed"); return
+            }
             outboundIndex++
+            onEvent("client_char_write_ok", diag("status" to status, "next" to outboundIndex, "queued" to (outbound?.size?.toString() ?: "none")))
             if (outboundIndex < (outbound?.size ?: 0)) armTimeout(TRANSPORT_TIMEOUT_MS, "transport_write_timeout")
             writeNextFragment()
         }
@@ -304,19 +343,38 @@ internal class G2cGattLink(
         characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         characteristic.value = fragments[outboundIndex]
         pendingWriteIndex = outboundIndex
-        return try {
-            if (!active.writeCharacteristic(characteristic)) {
-                pendingWriteIndex = null
-                outbound = null
-                fail("gatt_write_failed")
-                false
-            } else true
-        } catch (_: SecurityException) { pendingWriteIndex = null; outbound = null; fail("permission_required"); false }
+        val accepted = try {
+            active.writeCharacteristic(characteristic)
+        } catch (_: SecurityException) {
+            onEvent("client_write_return", diag("ret" to "security_exception", "index" to outboundIndex))
+            pendingWriteIndex = null; outbound = null; fail("permission_required"); return false
+        }
+        onEvent("client_write_return", diag("ret" to accepted, "index" to outboundIndex))
+        if (!accepted) {
+            pendingWriteIndex = null
+            outbound = null
+            fail("gatt_write_failed")
+            return false
+        }
+        return true
     }
 
     private fun armTimeout(delay: Long, code: String) {
         cancelTimeout()
-        timeout = Runnable { fail(code) }.also { handler.postDelayed(it, delay) }
+        timeout = Runnable {
+            // The pending operation identity is the `code` that armed the timeout; the
+            // write-queue fields are only meaningful for transport_write_timeout.
+            onEvent(
+                "client_timeout_fired",
+                diag(
+                    "code" to code,
+                    "pendingWrite" to (pendingWriteIndex?.toString() ?: "none"),
+                    "index" to outboundIndex,
+                    "queued" to (outbound?.size?.toString() ?: "none"),
+                ),
+            )
+            fail(code)
+        }.also { handler.postDelayed(it, delay) }
     }
 
     private fun cancelTimeout() {
@@ -326,7 +384,7 @@ internal class G2cGattLink(
 
     private fun disconnectFromRemote() {
         if (closed.getAndSet(true)) return
-        onEvent("client_disconnected", null)
+        onEvent("client_disconnected", diag())
         cancelTimeout()
         reassembler.clear()
         outbound = null
@@ -340,7 +398,7 @@ internal class G2cGattLink(
 
     private fun fail(code: String) {
         if (closed.getAndSet(true)) return
-        onEvent("client_failure", code)
+        onEvent("client_failure", diag("code" to code))
         cancelTimeout()
         reassembler.clear()
         outbound = null

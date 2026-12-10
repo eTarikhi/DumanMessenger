@@ -43,6 +43,8 @@ flutter build apk --debug        -> succeeded
 physical two-device BLE workflow -> works on both phones
 ```
 
+Owner-run automated two-device instrumented run, **2026-12-10 — FAILED (see the runner section in §4)**: both roles connected and subscribed, then neither payload crossed; central `transport_write_timeout`, peripheral no inbound frame followed by a clean remote disconnect. No BLE payload exchange is established by this run; the diagnostic rerun (increment 7B-3) is pending.
+
 Static cross-check available in this repository (agent side, **not** a test run): the 13 files in `mobile/app/test/` declare exactly **67** `test(` / `testWidgets(` cases, which is consistent with the reported total. This only confirms the arithmetic of the declared suite; it is not evidence that any test executed.
 
 ### Provenance limits of the recorded results
@@ -76,7 +78,27 @@ Defaults are the owner's pair — central `5203ee08c035835d` (SM-G610F, API 27),
 
 The runner verifies adb, both serials and their `device` state, models and API levels, Bluetooth state, the API 27 Location requirement on the scanning device (and never changes it), and the declared-plus-required runtime permissions per role and API level. It installs with `adb install -r` (application data preserved), starts the peripheral role first, waits for the real `role=peripheral phase=server-start` marker instead of a fixed sleep, then starts the central, captures each device's instrumentation output and logcat separately under `artifacts/ble-two-device/<yyyyMMdd-HHmmss>/` (git-ignored), and requires the exact per-role success markers — both directions, `late_frames=0`, `send_refused=true` — plus `OK (1 test)` from both instrumentations. A missing marker, assertion failure, crash, timeout, unexpected `INAPPLICABLE` or disconnect exits nonzero.
 
-This runner has **not** been executed yet: not in the agent workspace, which has no phone, adb or Android SDK, and not on the owner's pair as of this commit. Until it is run there and its `summary.txt` and both logcats are attached, the two-device result stays class C (the owner-reported manual run recorded in §3).
+### First automated two-device run (owner-run): FAILED — diagnostic rerun pending
+
+The runner was executed once, by the owner, on 2026-12-10, producing `artifacts/ble-two-device/20261210-033318`. It is recorded here because it is the strongest automated evidence to date — and it failed:
+
+```text
+both APKs installed; both roles reached GATT connection and subscription readiness;
+central:     no inbound small frame within 30000 ms; state=TIMED_OUT; error=transport_write_timeout;
+             frames=[none]; last events: client_connected, client_service_discovery_started,
+             client_service_discovery_result:status=0, client_service_found,
+             client_cccd_write_result:status=0, client_failure:transport_write_timeout
+peripheral:  no inbound small frame within 30000 ms; state=DISCONNECTED; error=none;
+             frames=[none]; last events: server_client_connected,
+             server_cccd_write_request:accepted=true, server_subscription_ready,
+             server_connection_callback:status=0,state=0, server_client_disconnected:status=0,
+             server_advertising_already_active
+both:        FAILURES!!! Tests run: 1, Failures: 1
+```
+
+What this establishes: the two roles never exchanged a single application payload in either direction; the central's outbound ATT write never completed (no `onCharacteristicWrite` observed within the 15 s transport deadline); the peripheral then observed a clean remote disconnect (`status=0,state=0`) and timed out its own wait. No BLE payload exchange, authentication, encryption, replay protection or delivery property is established by this run. The class-C manual "works on both phones" report in §3 is **not corroborated** by this automated run; neither is contradicted — the manual claim lacks a role, a commit, and markers, and stays class C, unverified.
+
+Suspected (not proven): the first application write was enqueued behind the in-flight `gatt.requestMtu(247)` call, or an ATT-level link failure occurred before the write was dispatched. Discrimination requires timestamped diagnostic events. Increment **7B-3** ("diagnostic-only BLE instrumentation improvement") adds exactly that: device-local monotonic `t=` timestamps on every transport event, `onMtuChanged` entry/result logging on both sides, `onCharacteristicWrite`/`onNotificationSent` entry events before their guards with stale/error/ok classification, `writeCharacteristic`/`notifyCharacteristicChanged` return values, timeout-fire events naming the pending operation, a server-side write-decision log with a reason string, and a test-harness change that also mirrors events to the per-device logcat. **Transport behavior, protocol format, framing, MTU handling, `requestMtu` placement, write type, timeouts, assertions and PASS criteria are unchanged.** The diagnostic rerun is **pending**; until it is executed on both phones and its `summary.txt` and both logcats are attached, the result remains FAILED with a root cause under investigation.
 
 ## 5. Acceptance gate ledger
 
@@ -87,7 +109,7 @@ Transport-scope gates (these are what the owner's validation now covers):
 | **T1 — source scope** | Foreground-only, TEST-ONLY channels, no production messaging, no trust/authentication state exposed | **Met** | Source review + `flutter analyze` (class A) |
 | **T2 — toolchain** | `flutter analyze` clean, `flutter test` green, debug APK builds | **Met** | Classes A + B (owner-run) |
 | **T3 — runtime permissions** | Operation-scoped requests; denial never continues an operation; permanent denial routes to settings | **Met, owner-reported** | Class C, without a recorded per-API matrix |
-| **T4 — two-device BLE** | Client and server roles interoperate on real handsets; `service_ready` only after real service/CCCD completion | **Met, owner-reported** | Class C, without device models or role breakdown |
+| **T4 — two-device BLE** | Client and server roles interoperate on real handsets; `service_ready` only after real service/CCCD completion | **Met, owner-reported — NOT corroborated; automated two-device run 2026-12-10 FAILED at the first frame (see runner section in §4); diagnostic rerun pending** | Class C manual report, unverified; no payload exchange established by the automated run |
 | **T5 — lifecycle** | Pause, disposal, disconnect and stop-server tear down radio work; no silent restart | **Met, owner-reported** | Class C, partially exercised |
 | **T6 — diagnostics** | Bounded, privacy-safe diagnostics (no addresses, names, keys or payload bytes) surfaced in the UI | **Met** | Source review; the Dart parser rejects out-of-contract values |
 
