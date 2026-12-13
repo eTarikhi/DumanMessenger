@@ -330,8 +330,11 @@ internal class G2cGattServer(
             if (peer == null) publish(null, G2cLinkState.DISCONNECTED)
         }
         override fun onStartFailure(errorCode: Int) {
-            if (errorCode == AdvertiseCallback.ADVERTISE_FAILED_ALREADY_STARTED && server != null) {
-                // The stack already advertises this callback; keep the server running.
+            if (advertiseFailureIsBenign(errorCode)) {
+                // ADVERTISE_FAILED_ALREADY_STARTED is never a genuine failure — the same advertiser
+                // callback is still registered. It is benign whether the server is still running
+                // (we keep advertising) or already tearing down (nothing to report), so it must not
+                // be surfaced as a server_failure. Genuine error codes still fall through to fail().
                 cancelTimeout()
                 onEvent("server_advertising_already_active", diag())
                 return

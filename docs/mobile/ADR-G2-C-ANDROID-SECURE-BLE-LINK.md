@@ -17,9 +17,68 @@ G2-C supports both explicit Android GATT roles: the central/client scans and con
 
 G2-C primary service UUID: `a71c0001-7d2b-4f5a-9d11-6c47c20a0001`; bidirectional data characteristic UUID: `a71c0002-7d2b-4f5a-9d11-6c47c20a0001`; Client Characteristic Configuration Descriptor is the standard `0x2902`. The characteristic uses write-with-response and notify. Notifications require CCCD subscription; client considers the service ready only after descriptor write completion, server only after valid CCCD subscription. Server accepts one peer at a time and rejects other concurrent peers; teardown clears GATT/server/advertiser references and pending buffers. UUID matching is transport routing only, never identity proof.
 
-MTU starts at mandatory ATT default 23. The client requests 247 after notification setup, but operation does not depend on that request succeeding. Both sides use the negotiated MTU when known and reserve the ATT 3-byte operation overhead. Application fragmentation has a 9-byte fragment header, 2,048-byte maximum reassembled message, at most 192 fragments, one in-flight message per direction, strictly ordered zero-based fragments, full declared-length checks, and a 15-second reassembly deadline. At default ATT MTU 23 this leaves 11 fragment payload bytes and 187 fragments for the maximum message, within the cap. G2-C frame validation has a 4-byte header and at most 512-byte frame payload (516-byte full frame). These limits bound buffers; fragmentation/reassembly is still unauthenticated and never proves peer identity.
+MTU starts at mandatory ATT default 23. The client requests 247 after notification setup; the first outbound write is now gated on that negotiation resolving (see *MTU write gate, callback threading, and advertising teardown* below) rather than issued at an unknown MTU. Both sides use the negotiated MTU when known and reserve the ATT 3-byte operation overhead. Application fragmentation has a 9-byte fragment header, 2,048-byte maximum reassembled message, at most 192 fragments, one in-flight message per direction, strictly ordered zero-based fragments, full declared-length checks, and a 15-second reassembly deadline. At default ATT MTU 23 this leaves 11 fragment payload bytes and 187 fragments for the maximum message, within the cap. G2-C frame validation has a 4-byte header and at most 512-byte frame payload (516-byte full frame). These limits bound buffers; fragmentation/reassembly is still unauthenticated and never proves peer identity.
 
 All BLE work is user/foreground initiated. Client connection uses `connectGatt(context, false, callback, TRANSPORT_LE)`, available at API 27; server open/service/advertise and scan APIs also predate API 27. Android 12+ checks CONNECT, SCAN, and ADVERTISE runtime grants separately. API 23–30 scan checks legacy ACCESS_FINE_LOCATION; below API 23 runtime grants do not exist. No API 33-only write/notification overload is required. Connection, service registration/discovery, descriptor setup, scan, and assembly have bounded deadlines; disconnect, permission loss, Activity pause, timeout, malformed data, or write failure clear local operations. No background scan/service is introduced.
+
+### MTU write gate, callback threading, and advertising teardown (Phase 2 hardening)
+
+**MTU write gate.** A first outbound write issued while an ATT MTU change is still in flight (the
+`requestMtu(247)` was accepted but `onMtuChanged` had not yet been delivered) was observed, across
+three two-device runs, to be silently dropped by the local stack: `writeCharacteristic` returned
+true, `onCharacteristicWrite` never fired, and the peer application received nothing until the
+15-second transport timeout tore the link down. Deferring the first write until the negotiation
+resolves removed the failure on the experimental build (a later run reached a full bidirectional
+exchange). The finalized gate is a pure, unit-tested decision model (`MtuNegotiation.kt`) driven by
+`G2cGattLink`:
+
+- `requestMtu` **accepted** → gate `Negotiating`; the first `sendFrame` frame is held as a single
+  pending operation (never fragmented or written at the default) and released exactly once when
+  `onMtuChanged` reports success, fragmenting at the negotiated MTU.
+- `requestMtu` **synchronously rejected** (never dispatched, so no MTU transition is in flight) →
+  safe fallback to the ATT default 23, logged distinctly (`client_mtu_ready … fallback=true`).
+- `onMtuChanged` **failure status**, an **invalid MTU (< 23)**, or the **10-second negotiation
+  deadline** → a bounded fail with a distinct code (`mtu_negotiation_failed` / `mtu_negotiation_timeout`);
+  an accepted-but-unresolved negotiation never falls back to a 23-byte write mid-transition.
+- Negotiated MTU is clamped to the fragmentation ceiling (≤ 517); a smaller-than-requested MTU ≥ 23
+  is used as-is.
+
+The negotiation deadline uses a timer independent of the transport-write timer, is cancelled on every
+exit from `Negotiating` (success, fallback, or failure), and is cleared on `connect`/`close`/`fail`/
+`disconnectFromRemote`, so exactly one MTU timer is live per connection and none can release a frame
+or fail a link after teardown. `connect()` is the sole reset of the gate and the retained message id.
+
+**Callback threading and synchronization.** The client uses
+`connectGatt(context, false, callback, TRANSPORT_LE)`. Verified against the AOSP framework source for
+both the API-27 and API-31 lines, that overload passes **no `Handler`**, and the documented contract
+is that callbacks are then delivered on **"an un-specified background thread"** — not the main looper.
+Because the Binder thread pool can dispatch concurrently, an earlier assumption of main-thread
+confinement was unsound: the `@Synchronized` mutators run on caller threads (platform-channel /
+instrumentation) while the callbacks previously read shared, non-volatile GATT/MTU/outbound/gate
+state with no lock and no happens-before edge. The fix makes the synchronization discipline uniform:
+every `BluetoothGattCallback` method and every timeout runnable now acquires the same object monitor
+as the `@Synchronized` mutators, and `fail()` / `disconnectFromRemote()` are `@Synchronized`. All
+shared state is therefore read and written under one lock, giving mutual exclusion between concurrent
+callbacks and caller threads plus memory visibility. This changes no BLE timing, write type, MTU
+request, fragmentation, UUIDs, channel contracts, or payload-withholding behavior.
+
+**Advertising teardown correction.** The peripheral's `AdvertiseCallback.onStartFailure` treated
+`ADVERTISE_FAILED_ALREADY_STARTED` (code 3) as benign only while the server was still running. A
+post-disconnect re-advertise (`resetPeer` → `startAdvertising`) that raced with `stop()` delivering
+that code after `server` was already nulled fell through to `fail("advertising_failed_3")`, producing
+a misleading `server_failure` token after an otherwise successful exchange. The classification is now a
+pure, unit-tested predicate (`AdvertiseFailure.kt`): `ADVERTISE_FAILED_ALREADY_STARTED` is benign
+regardless of server state (it only means the same advertiser callback is still registered), while
+every other error code still fails the server. Genuine advertising failures are not suppressed.
+
+**Scope and limits.** These are transport-layer changes to the TEST-ONLY G2-C link. They establish no
+authentication, encryption, replay protection, session keys, or peer identity, and `authenticated`
+remains false throughout. The MTU-race is a **supported** cause of the observed app-boundary failure
+signature, not a proven sole root cause of every transport failure; the radio/controller interior
+remains unobservable on these stock non-root devices (see the BTSnoop extraction and HCI feasibility
+records). The finalized gate is validated by `:app:compileDebugKotlin` and JVM unit tests only; the
+earlier passing two-device run exercised the experimental gate, not this finalized build, so a separate
+physical two-device validation of the finalized build is still required.
 
 ### Permission request policy (implemented in TEST-ONLY bridge)
 

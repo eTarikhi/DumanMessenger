@@ -32,6 +32,9 @@ internal class G2cGattLink(
         private const val CONNECT_TIMEOUT_MS = 15_000L
         private const val DISCOVERY_TIMEOUT_MS = 10_000L
         private const val TRANSPORT_TIMEOUT_MS = 15_000L
+        // MTU-race experiment: a bounded MTU-negotiation timeout, deliberately distinct from the
+        // 15 s transport-write timeout so the two failures are never conflated.
+        private const val MTU_NEGOTIATION_TIMEOUT_MS = 10_000L
     }
 
     private val appContext = context.applicationContext
@@ -44,9 +47,31 @@ internal class G2cGattLink(
     private var outbound: List<ByteArray>? = null
     private var outboundIndex = 0
     private var nextMessageId = 1
+
+    /**
+     * Increment I-1a semantics: the message id of the **last outbound operation attempted since
+     * the most recent [connect]**, or `null` before the first operation. Assigned by [sendFrame]
+     * from the same id passed to fragmentation, before any event for that operation; deliberately
+     * NOT cleared when the outbound queue retires (completion, failure, timeout, disconnect,
+     * close), so a late `onCharacteristicWrite` still reports the id of the operation it belongs
+     * to. A newer id can only appear after [connect] resets this field or a later [sendFrame]
+     * overwrites it, so a retained id can never be a later operation's id. `null` renders as
+     * `msg=none`.
+     */
+    private var outboundMessageId: Int? = null
     private var serviceDiscoveryHandled = false
     private var descriptorWritePending = false
     private var pendingWriteIndex: Int? = null
+    // MTU write gate. [mtuGate] is the single source of truth for "may the first write proceed?"
+    // (see [decideMtuGate]); it replaces a bare ready flag so every negotiation outcome — accepted,
+    // synchronously rejected, callback success/failure, timeout — is an explicit, distinguishable
+    // state. [mtuPending] holds one frame (type, payload) queued while the gate is not yet Ready.
+    // [mtuTimeout] is a timer independent of [timeout] so a pending write's transport timeout can
+    // never clobber the MTU-negotiation deadline (and vice versa). All three are reset on every
+    // connect() so a stale pending frame or timer can never be released across a reconnect.
+    private var mtuGate: MtuGateState = MtuGateState.Idle
+    private var mtuPending: Pair<Int, ByteArray>? = null
+    private var mtuTimeout: Runnable? = null
     private val reassembler = G2cFragmentReassembler(
         onComplete = { message ->
             try { onMessage(G2cGattProtocol.decode(message)) }
@@ -62,6 +87,45 @@ internal class G2cGattLink(
         G2cDiagnostics.detail(SystemClock.elapsedRealtime(), *fields)
 
     val isTransportBusy: Boolean get() = outbound != null
+
+    /**
+     * Increment I-1: shared correlation fields for write-path diagnostic events. Appends
+     * `queued`, `index` and `msg` exactly as the pre-existing inline expressions rendered them
+     * (queue size or `none`; current fragment index, or `none` when no fragment is in flight;
+     * the last attempted operation's message id, or `none` before the first sendFrame after a
+     * connect — see [outboundMessageId]). All values are bounded integers or short literals:
+     * no payload, address, or identity data.
+     */
+    private fun writeDiag(vararg fields: Pair<String, Any?>): String {
+        val queued = outbound?.size
+        val index = if (queued == null || outboundIndex >= queued) "none" else outboundIndex
+        val msg = outboundMessageId?.toString() ?: "none"
+        return diag(
+            *fields,
+            "queued" to (queued?.toString() ?: "none"),
+            "index" to index,
+            "msg" to msg,
+        )
+    }
+
+    /**
+     * Increment I-1b: compact rendering of the same correlation values as [writeDiag]
+     * (`q=`, `idx=`, `msg=` with identical `none` semantics) for events whose full-label
+     * detail exceeded the existing caps: `client_char_write_entry` (64-char UI ring) and
+     * `client_timeout_fired` (96-char instrumentation/logcat event line). Formatting only:
+     * no new state, no field value or meaning changes.
+     */
+    private fun queueDiag(vararg fields: Pair<String, Any?>): String {
+        val queued = outbound?.size
+        val index = if (queued == null || outboundIndex >= queued) "none" else outboundIndex
+        val msg = outboundMessageId?.toString() ?: "none"
+        return diag(
+            *fields,
+            "q" to (queued?.toString() ?: "none"),
+            "idx" to index,
+            "msg" to msg,
+        )
+    }
 
     val isClosed: Boolean get() = closed.get()
 
@@ -107,9 +171,13 @@ internal class G2cGattLink(
         descriptorWritePending = false
         pendingWriteIndex = null
         negotiatedMtu = 23
+        mtuGate = MtuGateState.Idle
+        mtuPending = null
+        cancelMtuTimeout()
         reassembler.clear()
         outbound = null
         outboundIndex = 0
+        outboundMessageId = null
         onEvent("client_connect_attempt", diag())
         publish(G2cLinkSnapshot(G2cLinkState.CONNECTING))
         armTimeout(CONNECT_TIMEOUT_MS, "connection_timeout")
@@ -132,11 +200,13 @@ internal class G2cGattLink(
     fun close() {
         if (closed.getAndSet(true)) return
         cancelTimeout()
+        cancelMtuTimeout()
         reassembler.clear()
         outbound = null
         outboundIndex = 0
         pendingWriteIndex = null
         descriptorWritePending = false
+        mtuPending = null
         val active = gatt
         gatt = null
         publish(G2cLinkSnapshot(G2cLinkState.DISCONNECTING))
@@ -151,85 +221,98 @@ internal class G2cGattLink(
 
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (closed.get() || this@G2cGattLink.gatt !== gatt) return
-            onEvent("client_connection_callback", diag("status" to status, "state" to newState))
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                fail("gatt_connection_error_$status")
-                return
-            }
-            when (newState) {
-                BluetoothProfile.STATE_CONNECTED -> {
-                    if (snapshot.state != G2cLinkState.CONNECTING) return
-                    // Connected is transport only: the service is not ready until discovery
-                    // succeeds and the notifications descriptor write is acknowledged.
-                    publish(G2cLinkSnapshot(G2cLinkState.CONNECTED_UNAUTHENTICATED))
-                    onEvent("client_connected", diag())
-                    armTimeout(DISCOVERY_TIMEOUT_MS, "service_discovery_timeout")
-                    try {
-                        if (!gatt.discoverServices()) {
-                            onEvent("client_service_discovery_start_failed", diag())
-                            fail("service_discovery_failed")
-                        } else onEvent("client_service_discovery_started", diag())
-                    } catch (_: SecurityException) {
-                        fail("permission_required")
-                    }
+            // Android delivers BluetoothGattCallback methods on an un-specified background (Binder)
+            // thread when connectGatt is given no Handler — verified against the AOSP contract for the
+            // connectGatt(context, autoConnect, callback, transport) overload used by connect()
+            // (handler==null -> "callbacks will happen on an un-specified background thread"). Binder
+            // threads are a pool, so callbacks may arrive concurrently on different threads. Every
+            // callback therefore takes the same monitor as the @Synchronized mutators (sendFrame,
+            // writeNextFragment, applyMtuGate, releasePendingForMtu, connect, close, revalidate),
+            // giving one lock for all shared GATT/MTU/outbound/gate state: mutual exclusion between
+            // concurrent callbacks and against caller threads, plus happens-before visibility.
+            synchronized(this@G2cGattLink) {
+                if (closed.get() || this@G2cGattLink.gatt !== gatt) return
+                onEvent("client_connection_callback", diag("status" to status, "state" to newState))
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    fail("gatt_connection_error_$status")
+                    return
                 }
-                BluetoothProfile.STATE_DISCONNECTED -> disconnectFromRemote()
+                when (newState) {
+                    BluetoothProfile.STATE_CONNECTED -> {
+                        if (snapshot.state != G2cLinkState.CONNECTING) return
+                        // Connected is transport only: the service is not ready until discovery
+                        // succeeds and the notifications descriptor write is acknowledged.
+                        publish(G2cLinkSnapshot(G2cLinkState.CONNECTED_UNAUTHENTICATED))
+                        onEvent("client_connected", diag())
+                        armTimeout(DISCOVERY_TIMEOUT_MS, "service_discovery_timeout")
+                        try {
+                            if (!gatt.discoverServices()) {
+                                onEvent("client_service_discovery_start_failed", diag())
+                                fail("service_discovery_failed")
+                            } else onEvent("client_service_discovery_started", diag())
+                        } catch (_: SecurityException) {
+                            fail("permission_required")
+                        }
+                    }
+                    BluetoothProfile.STATE_DISCONNECTED -> disconnectFromRemote()
+                }
             }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (closed.get() || this@G2cGattLink.gatt !== gatt ||
-                snapshot.state != G2cLinkState.CONNECTED_UNAUTHENTICATED || serviceDiscoveryHandled
-            ) return
-            serviceDiscoveryHandled = true
-            cancelTimeout()
-            onEvent("client_service_discovery_result", diag("status" to status))
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                fail("service_discovery_failed")
-                return
-            }
-            val service = gatt.getService(G2cGattProtocol.SERVICE_UUID)
-            val characteristic = service?.getCharacteristic(G2cGattProtocol.DATA_CHARACTERISTIC_UUID)
-            val required = BluetoothGattCharacteristic.PROPERTY_WRITE or
-                BluetoothGattCharacteristic.PROPERTY_NOTIFY
-            if (service == null) {
-                onEvent("client_service_missing", diag())
-                fail("g2c_service_mismatch")
-                return
-            }
-            if (characteristic == null) {
-                onEvent("client_characteristic_missing", diag())
-                fail("g2c_service_mismatch")
-                return
-            }
-            if (characteristic.properties and required != required) {
-                onEvent("client_characteristic_invalid", diag("properties" to characteristic.properties))
-                fail("g2c_service_mismatch")
-                return
-            }
-            onEvent("client_service_found", diag())
-            val descriptor = characteristic.getDescriptor(G2cGattProtocol.CLIENT_CONFIGURATION_UUID)
-            if (descriptor == null) {
-                onEvent("client_cccd_missing", diag())
-                fail("notification_setup_failed")
-                return
-            }
-            if (!gatt.setCharacteristicNotification(characteristic, true)) {
-                onEvent("client_cccd_local_enable_failed", diag())
-                fail("notification_setup_failed")
-                return
-            }
-            descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-            armTimeout(DISCOVERY_TIMEOUT_MS, "notification_setup_timeout")
-            descriptorWritePending = true
-            try {
-                if (!gatt.writeDescriptor(descriptor)) {
-                    descriptorWritePending = false
-                    fail("notification_setup_failed")
+            synchronized(this@G2cGattLink) {
+                if (closed.get() || this@G2cGattLink.gatt !== gatt ||
+                    snapshot.state != G2cLinkState.CONNECTED_UNAUTHENTICATED || serviceDiscoveryHandled
+                ) return
+                serviceDiscoveryHandled = true
+                cancelTimeout()
+                onEvent("client_service_discovery_result", diag("status" to status))
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    fail("service_discovery_failed")
+                    return
                 }
-            } catch (_: SecurityException) {
-                fail("permission_required")
+                val service = gatt.getService(G2cGattProtocol.SERVICE_UUID)
+                val characteristic = service?.getCharacteristic(G2cGattProtocol.DATA_CHARACTERISTIC_UUID)
+                val required = BluetoothGattCharacteristic.PROPERTY_WRITE or
+                    BluetoothGattCharacteristic.PROPERTY_NOTIFY
+                if (service == null) {
+                    onEvent("client_service_missing", diag())
+                    fail("g2c_service_mismatch")
+                    return
+                }
+                if (characteristic == null) {
+                    onEvent("client_characteristic_missing", diag())
+                    fail("g2c_service_mismatch")
+                    return
+                }
+                if (characteristic.properties and required != required) {
+                    onEvent("client_characteristic_invalid", diag("properties" to characteristic.properties))
+                    fail("g2c_service_mismatch")
+                    return
+                }
+                onEvent("client_service_found", diag())
+                val descriptor = characteristic.getDescriptor(G2cGattProtocol.CLIENT_CONFIGURATION_UUID)
+                if (descriptor == null) {
+                    onEvent("client_cccd_missing", diag())
+                    fail("notification_setup_failed")
+                    return
+                }
+                if (!gatt.setCharacteristicNotification(characteristic, true)) {
+                    onEvent("client_cccd_local_enable_failed", diag())
+                    fail("notification_setup_failed")
+                    return
+                }
+                descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                armTimeout(DISCOVERY_TIMEOUT_MS, "notification_setup_timeout")
+                descriptorWritePending = true
+                try {
+                    if (!gatt.writeDescriptor(descriptor)) {
+                        descriptorWritePending = false
+                        fail("notification_setup_failed")
+                    }
+                } catch (_: SecurityException) {
+                    fail("permission_required")
+                }
             }
         }
         override fun onDescriptorWrite(
@@ -237,40 +320,57 @@ internal class G2cGattLink(
             descriptor: BluetoothGattDescriptor,
             status: Int,
         ) {
-            if (closed.get() || this@G2cGattLink.gatt !== gatt ||
-                descriptor.uuid != G2cGattProtocol.CLIENT_CONFIGURATION_UUID || !descriptorWritePending
-            ) return
-            descriptorWritePending = false
-            onEvent("client_cccd_write_result", diag("status" to status))
-            if (status != BluetoothGatt.GATT_SUCCESS) fail("notification_setup_failed")
-            else {
-                cancelTimeout()
-                publish(G2cLinkSnapshot(G2cLinkState.SERVICE_READY))
-                try {
-                    // The call site, argument and timing are unchanged; only the result is logged.
-                    val mtuAccepted = gatt.requestMtu(247)
-                    onEvent("client_mtu_request", diag("ret" to mtuAccepted, "mtu" to 247))
-                } catch (_: SecurityException) {
-                    onEvent("client_mtu_request", diag("ret" to "security_exception", "mtu" to 247))
-                    fail("permission_required")
+            synchronized(this@G2cGattLink) {
+                if (closed.get() || this@G2cGattLink.gatt !== gatt ||
+                    descriptor.uuid != G2cGattProtocol.CLIENT_CONFIGURATION_UUID || !descriptorWritePending
+                ) return
+                descriptorWritePending = false
+                onEvent("client_cccd_write_result", diag("status" to status))
+                if (status != BluetoothGatt.GATT_SUCCESS) fail("notification_setup_failed")
+                else {
+                    cancelTimeout()
+                    publish(G2cLinkSnapshot(G2cLinkState.SERVICE_READY))
+                    // The call site, argument and timing are unchanged; only the result feeds the gate.
+                    // requestMtu() returning true means the request was DISPATCHED, not that negotiation
+                    // succeeded — success arrives only via onMtuChanged, which is what opens the gate.
+                    try {
+                        val mtuAccepted = gatt.requestMtu(247)
+                        onEvent("client_mtu_request", diag("ret" to mtuAccepted, "mtu" to 247))
+                        applyMtuGate(MtuGateEvent.RequestResult(mtuAccepted))
+                    } catch (_: SecurityException) {
+                        onEvent("client_mtu_request", diag("ret" to "security_exception", "mtu" to 247))
+                        fail("permission_required")
+                    } catch (_: RuntimeException) {
+                        // A non-security throw is an exceptional stack state; fail bounded rather than
+                        // infer a usable MTU or silently write at the default.
+                        onEvent("client_mtu_request", diag("ret" to "error", "mtu" to 247))
+                        fail("mtu_request_failed")
+                    }
                 }
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            // Callback presence (even before any state guard) is itself the diagnostic: an
-            // absent line means the stack never delivered the MTU result.
-            onEvent("client_mtu_changed", diag("status" to status, "mtu" to mtu))
-            if (closed.get() || this@G2cGattLink.gatt !== gatt) return
-            if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) negotiatedMtu = mtu.coerceAtMost(517)
-            // Negotiation failure safely retains the mandatory ATT default MTU of 23.
+            synchronized(this@G2cGattLink) {
+                // Callback presence (even before any state guard) is itself the diagnostic: an
+                // absent line means the stack never delivered the MTU result.
+                onEvent("client_mtu_changed", diag("status" to status, "mtu" to mtu))
+                // Stale callback from a prior connection: never touch the current connection's state.
+                if (closed.get() || this@G2cGattLink.gatt !== gatt) return
+                // Success opens the gate and releases the deferred frame once; a non-success status or
+                // an invalid MTU is a distinct bounded failure (mtu_negotiation_failed), never a silent
+                // MTU-23 write. A duplicate callback finds the gate no longer Negotiating and is ignored.
+                applyMtuGate(MtuGateEvent.Callback(status == BluetoothGatt.GATT_SUCCESS, mtu))
+            }
         }
 
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-            if (closed.get() || this@G2cGattLink.gatt !== gatt || snapshot.state != G2cLinkState.SERVICE_READY ||
-                characteristic.uuid != G2cGattProtocol.DATA_CHARACTERISTIC_UUID) return
-            val value = characteristic.value?.copyOf() ?: run { fail("protocol_error"); return }
-            reassembler.accept(value, negotiatedMtu)
+            synchronized(this@G2cGattLink) {
+                if (closed.get() || this@G2cGattLink.gatt !== gatt || snapshot.state != G2cLinkState.SERVICE_READY ||
+                    characteristic.uuid != G2cGattProtocol.DATA_CHARACTERISTIC_UUID) return
+                val value = characteristic.value?.copyOf() ?: run { fail("protocol_error"); return }
+                reassembler.accept(value, negotiatedMtu)
+            }
         }
 
         override fun onCharacteristicWrite(
@@ -278,49 +378,64 @@ internal class G2cGattLink(
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            // Entry is logged BEFORE any guard: callback-not-observed is now distinguishable
-            // from stale callback (wrong instance/uuid/index) and from callback-with-error.
-            onEvent(
-                "client_char_write_entry",
-                diag(
-                    "status" to status,
-                    "pending" to (pendingWriteIndex?.toString() ?: "none"),
-                    "index" to outboundIndex,
-                    "queued" to (outbound?.size?.toString() ?: "none"),
-                    "closed" to closed.get(),
-                ),
-            )
-            val staleReason = when {
-                closed.get() -> "closed"
-                this@G2cGattLink.gatt !== gatt -> "not_our_gatt"
-                characteristic.uuid != G2cGattProtocol.DATA_CHARACTERISTIC_UUID -> "wrong_characteristic"
-                pendingWriteIndex != outboundIndex -> "index_mismatch"
-                outbound == null -> "no_outbound"
-                else -> null
+            synchronized(this@G2cGattLink) {
+                // Entry is logged BEFORE any guard: callback-not-observed is now distinguishable
+                // from stale callback (wrong instance/uuid/index) and from callback-with-error.
+                // I-1b: compact labels (st/pen/cls + q/idx/msg) keep the full `t=` inside the
+                // 64-char UI ring for realistic values; worst-case length is 63.
+                onEvent(
+                    "client_char_write_entry",
+                    queueDiag(
+                        "st" to status,
+                        "pen" to (pendingWriteIndex?.toString() ?: "none"),
+                        "cls" to closed.get(),
+                    ),
+                )
+                val staleReason = when {
+                    closed.get() -> "closed"
+                    this@G2cGattLink.gatt !== gatt -> "not_our_gatt"
+                    characteristic.uuid != G2cGattProtocol.DATA_CHARACTERISTIC_UUID -> "wrong_characteristic"
+                    pendingWriteIndex != outboundIndex -> "index_mismatch"
+                    outbound == null -> "no_outbound"
+                    else -> null
+                }
+                if (staleReason != null) {
+                    onEvent("client_char_write_stale", writeDiag("reason" to staleReason))
+                    return
+                }
+                pendingWriteIndex = null
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    onEvent("client_char_write_error", writeDiag("status" to status))
+                    outbound = null; fail("gatt_write_failed"); return
+                }
+                outboundIndex++
+                onEvent("client_char_write_ok", writeDiag("status" to status, "next" to outboundIndex))
+                if (outboundIndex < (outbound?.size ?: 0)) armTimeout(TRANSPORT_TIMEOUT_MS, "transport_write_timeout")
+                writeNextFragment()
             }
-            if (staleReason != null) {
-                onEvent("client_char_write_stale", diag("reason" to staleReason))
-                return
-            }
-            pendingWriteIndex = null
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                onEvent("client_char_write_error", diag("status" to status))
-                outbound = null; fail("gatt_write_failed"); return
-            }
-            outboundIndex++
-            onEvent("client_char_write_ok", diag("status" to status, "next" to outboundIndex, "queued" to (outbound?.size?.toString() ?: "none")))
-            if (outboundIndex < (outbound?.size ?: 0)) armTimeout(TRANSPORT_TIMEOUT_MS, "transport_write_timeout")
-            writeNextFragment()
         }
     }
 
     @Synchronized
     fun sendFrame(type: Int, payload: ByteArray): Boolean {
-        if (closed.get() || snapshot.state != G2cLinkState.SERVICE_READY || outbound != null) return false
+        if (closed.get() || snapshot.state != G2cLinkState.SERVICE_READY || outbound != null || mtuPending != null) return false
         val frame = try { G2cGattProtocol.encode(type, payload) }
         catch (_: IllegalArgumentException) { return false }
+        // MTU write gate: until the gate reaches Ready (successful negotiation, or a safe default
+        // fallback for a synchronously-rejected request), hold this frame as a single pending
+        // operation instead of fragmenting and writing at the default MTU. This returns true (the
+        // frame is accepted); the first writeCharacteristic is deferred to releasePendingForMtu()
+        // and fragmented with the resolved MTU. No MTU-23 write after an accepted negotiation fails.
+        if (!mtuGate.isReady) {
+            mtuPending = type to payload
+            onEvent("client_write_deferred_mtu", diag())
+            return true
+        }
         return try {
             outbound = G2cFragmentation.split(frame, negotiatedMtu, nextMessageId)
+            // I-1: record the id this frame was actually fragmented under before advancing
+            // the counter, so every event for this operation reports the same stable value.
+            outboundMessageId = nextMessageId
             nextMessageId = (nextMessageId + 1) and 0xffff
             outboundIndex = 0
             armTimeout(TRANSPORT_TIMEOUT_MS, "transport_write_timeout")
@@ -337,19 +452,37 @@ internal class G2cGattLink(
             cancelTimeout()
             return true
         }
-        val active = gatt ?: return false
+        val active = gatt ?: run {
+            onEvent("client_write_prepare_failed", writeDiag("reason" to "gatt_null"))
+            return false
+        }
         val characteristic = active.getService(G2cGattProtocol.SERVICE_UUID)
-            ?.getCharacteristic(G2cGattProtocol.DATA_CHARACTERISTIC_UUID) ?: return false
+            ?.getCharacteristic(G2cGattProtocol.DATA_CHARACTERISTIC_UUID) ?: run {
+            onEvent("client_write_prepare_failed", writeDiag("reason" to "characteristic_null"))
+            return false
+        }
         characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         characteristic.value = fragments[outboundIndex]
         pendingWriteIndex = outboundIndex
+        // I-1 (P1): explicit invocation event, logged immediately before the API call so its
+        // (index, msg) pair always describes the fragment actually attempted. Bounded, non-
+        // sensitive fields only: queue position, queue depth, negotiated MTU, ATT value length,
+        // message id. No payload, address, or identity data.
+        onEvent(
+            "client_write_call",
+            writeDiag(
+                "mtu" to negotiatedMtu,
+                "len" to fragments[outboundIndex].size,
+            ),
+        )
         val accepted = try {
             active.writeCharacteristic(characteristic)
         } catch (_: SecurityException) {
-            onEvent("client_write_return", diag("ret" to "security_exception", "index" to outboundIndex))
-            pendingWriteIndex = null; outbound = null; fail("permission_required"); return false
+            onEvent("client_write_return", writeDiag("ret" to "security_exception"))
+            pendingWriteIndex = null; outbound = null
+            fail("permission_required"); return false
         }
-        onEvent("client_write_return", diag("ret" to accepted, "index" to outboundIndex))
+        onEvent("client_write_return", writeDiag("ret" to accepted))
         if (!accepted) {
             pendingWriteIndex = null
             outbound = null
@@ -362,18 +495,22 @@ internal class G2cGattLink(
     private fun armTimeout(delay: Long, code: String) {
         cancelTimeout()
         timeout = Runnable {
-            // The pending operation identity is the `code` that armed the timeout; the
-            // write-queue fields are only meaningful for transport_write_timeout.
-            onEvent(
-                "client_timeout_fired",
-                diag(
-                    "code" to code,
-                    "pendingWrite" to (pendingWriteIndex?.toString() ?: "none"),
-                    "index" to outboundIndex,
-                    "queued" to (outbound?.size?.toString() ?: "none"),
-                ),
-            )
-            fail(code)
+            // Runs on the main-looper handler, but must still take the same monitor as the callbacks
+            // and @Synchronized mutators so a timeout never observes or mutates shared state concurrently.
+            synchronized(this@G2cGattLink) {
+                // The pending operation identity is the `code` that armed the timeout; the
+                // write-queue fields are only meaningful for transport_write_timeout.
+                // I-1b: compact q/idx labels keep the full `t=` inside the 96-char logcat event
+                // line (worst case 93) and, for realistic values, inside the 64-char UI ring.
+                onEvent(
+                    "client_timeout_fired",
+                    queueDiag(
+                        "code" to code,
+                        "pen" to (pendingWriteIndex?.toString() ?: "none"),
+                    ),
+                )
+                fail(code)
+            }
         }.also { handler.postDelayed(it, delay) }
     }
 
@@ -382,10 +519,100 @@ internal class G2cGattLink(
         timeout = null
     }
 
+    /**
+     * MTU-race experiment: dedicated negotiation timer, independent of [timeout] so it is never
+     * cancelled or replaced by a write's transport timeout. Its deadline is a distinct code and
+     * duration ([MTU_NEGOTIATION_TIMEOUT_MS]).
+     */
+    private fun armMtuTimeout(delay: Long) {
+        cancelMtuTimeout()
+        // Capture the connection instance this deadline belongs to. If a reconnect replaced [gatt],
+        // the stale timer must not fail the newer connection.
+        val owner = gatt ?: return
+        mtuTimeout = Runnable {
+            synchronized(this@G2cGattLink) {
+                if (closed.get() || this.gatt !== owner) return@synchronized
+                // Feed the deadline to the gate: it only fails while still Negotiating, so a resolved
+                // or terminal state ignores it and a stale timer cannot fire after success or teardown.
+                // Never releases a pending frame: an accepted-but-unresolved MTU must not be written at 23.
+                applyMtuGate(MtuGateEvent.Timeout)
+            }
+        }.also { handler.postDelayed(it, delay) }
+    }
+
+    private fun cancelMtuTimeout() {
+        mtuTimeout?.let(handler::removeCallbacks)
+        mtuTimeout = null
+    }
+
+    /**
+     * Feed an MTU-negotiation [event] to [decideMtuGate], publish the resulting state, and run the
+     * single required side effect. The negotiation deadline is cancelled whenever the gate leaves
+     * [MtuGateState.Negotiating] (success, safe default fallback, or failure) — including a terminal
+     * Failed reached directly by fail()/close()/disconnectFromRemote — so exactly one MTU timer is
+     * live per connection and none can outlive its transition.
+     */
+    @Synchronized
+    private fun applyMtuGate(event: MtuGateEvent) {
+        val previous = mtuGate
+        val transition = decideMtuGate(previous, event)
+        mtuGate = transition.state
+        if (previous is MtuGateState.Negotiating && transition.state !is MtuGateState.Negotiating) {
+            cancelMtuTimeout()
+        }
+        when (val action = transition.action) {
+            MtuGateAction.ArmTimeout -> armMtuTimeout(MTU_NEGOTIATION_TIMEOUT_MS)
+            is MtuGateAction.ReleasePending -> mtuGateReady(action.mtu, defaultFallback = false)
+            is MtuGateAction.ProceedDefault -> mtuGateReady(action.mtu, defaultFallback = true)
+            is MtuGateAction.Fail -> fail(action.code)
+            MtuGateAction.None -> Unit
+        }
+    }
+
+    /**
+     * Open the gate at the resolved [mtu] (already clamped by the decision model), emit the bounded
+     * readiness diagnostic, and release any frame deferred during negotiation exactly once.
+     */
+    @Synchronized
+    private fun mtuGateReady(mtu: Int, defaultFallback: Boolean) {
+        negotiatedMtu = mtu
+        onEvent("client_mtu_ready", diag("mtu" to mtu, "fallback" to defaultFallback))
+        releasePendingForMtu()
+    }
+
+    /**
+     * Release the single pending frame once, after successful MTU negotiation. Idempotent: it
+     * clears [mtuPending] before fragmenting, so a duplicate [callback] onMtuChanged (or a race
+     * with close/fail) cannot start a second operation. The first writeCharacteristic is issued
+     * here, fragmented with the negotiated MTU.
+     */
+    @Synchronized
+    private fun releasePendingForMtu() {
+        if (closed.get() || !mtuGate.isReady) return
+        val pending = mtuPending ?: return
+        if (outbound != null) return
+        if (snapshot.state != G2cLinkState.SERVICE_READY) return
+        mtuPending = null
+        val (type, payload) = pending
+        val frame = try { G2cGattProtocol.encode(type, payload) }
+        catch (_: IllegalArgumentException) { fail("protocol_error"); return }
+        try {
+            outbound = G2cFragmentation.split(frame, negotiatedMtu, nextMessageId)
+            outboundMessageId = nextMessageId
+            nextMessageId = (nextMessageId + 1) and 0xffff
+            outboundIndex = 0
+            armTimeout(TRANSPORT_TIMEOUT_MS, "transport_write_timeout")
+            writeNextFragment()
+        } catch (_: IllegalArgumentException) { outbound = null }
+    }
+
+    @Synchronized
     private fun disconnectFromRemote() {
         if (closed.getAndSet(true)) return
         onEvent("client_disconnected", diag())
         cancelTimeout()
+        cancelMtuTimeout()
+        mtuPending = null
         reassembler.clear()
         outbound = null
         outboundIndex = 0
@@ -396,10 +623,13 @@ internal class G2cGattLink(
         publish(G2cLinkSnapshot(G2cLinkState.DISCONNECTED))
     }
 
+    @Synchronized
     private fun fail(code: String) {
         if (closed.getAndSet(true)) return
         onEvent("client_failure", diag("code" to code))
         cancelTimeout()
+        cancelMtuTimeout()
+        mtuPending = null
         reassembler.clear()
         outbound = null
         outboundIndex = 0
