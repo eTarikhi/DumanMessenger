@@ -80,6 +80,62 @@ records). The finalized gate is validated by `:app:compileDebugKotlin` and JVM u
 earlier passing two-device run exercised the experimental gate, not this finalized build, so a separate
 physical two-device validation of the finalized build is still required.
 
+### Server callback threading and generation safety (Increment 8)
+
+**Server/advertiser callback threading.** `BluetoothManager.openGattServer(context, callback)` does
+**not** confine `BluetoothGattServerCallback` delivery to the main looper. Verified against the AOSP
+`BluetoothGattServer` for API 27: its `IBluetoothGattServerCallback.Stub` invokes `mCallback.onX(...)`
+directly on the incoming Binder thread (no `CallbackDelegate`/`Handler` wrapper), and the API 31
+mainline module behaves the same way. The Binder thread pool means server callbacks can arrive
+**concurrently on different threads**, and `start`/`stop`/`sendFrame`/`revalidate` run on the caller
+(platform-channel / instrumentation) thread. The earlier client-side conclusion therefore applies
+*more* strongly to the server: main-thread confinement cannot be assumed.
+
+**Synchronization strategy.** The server now guards all shared mutable state (`server`, `advertiser`,
+`advertiseCallback`, `peer`, `mtu`, `subscribed`, `serviceReady`, `outbound`, `outboundIndex`,
+`pendingNotificationIndex`, `serviceAdded`, `nextMessageId`, `destroyed`, `timeout`, and the
+`reassembler`) under a single monitor: every `BluetoothGattServerCallback` method, every
+`AdvertiseCallback` method, and both timeout runnables run inside `synchronized(this@G2cGattServer)`,
+and `fail`/`resetPeer`/`startAdvertising`/`notifyNext`/`respond`/`abortOutbound`/`armTimeout`/
+`armTransportTimeout`/`cancelTimeout`/`onDestroy` are `@Synchronized`. `start`/`stop`/`sendFrame`/
+`revalidate` were already `@Synchronized`. All access is therefore under one lock, giving mutual
+exclusion between concurrent Binder-thread callbacks and caller threads plus memory visibility. The
+Binder calls made while holding the monitor (`addService`, `notifyCharacteristicChanged`, `respond`,
+`cancelConnection`, `stopAdvertising`, `close`) are asynchronous and never re-enter a server callback
+synchronously, so there is no lock-order inversion or self-deadlock.
+
+**Generation token (the server-specific piece).** Unlike the client, which rejects stale callbacks by
+comparing the `gatt` instance it was registered for, the server callbacks receive only the peer
+`device`, never the server/advertiser instance — so a single reused callback object cannot tell a
+current callback from one belonging to a prior `start()`. The server therefore carries a `@Volatile`
+`generation` counter, bumped on every `start()` and `stop()`, and creates a **fresh** server callback
+and advertiser callback per generation that capture their `generation` and drop themselves via
+`isCurrentGeneration(gen, generation)` when it no longer matches. This makes a late callback or timer
+from a stopped server provably inert across a rapid `stop()`→`start()` cycle, which the old
+`server == null` guard alone could not (a stale callback arriving after a restart saw a non-null new
+`server` and could mutate the new connection). The peer-admission and notification-completion ordering
+rules were extracted into a pure, unit-tested model (`ServerBleDecisions.kt`) reused by the callbacks.
+
+**Advertising teardown.** The `AdvertiseCallback` benign-classification from the prior increment
+(`AdvertiseFailure.kt`) is retained and now also generation-guarded, so a post-disconnect re-advertise
+that races with `stop()` neither surfaces a misleading `server_failure:advertising_failed_3` nor acts
+on a newer generation.
+
+**Client/server integration preserved.** These are server-side changes only; the client MTU write gate,
+monitor-based callback synchronization, I‑1/I‑1a/I‑1b diagnostics, frame encoding/fragmentation/
+reassembly, and the MethodChannel/EventChannel contracts are unchanged. Client and server still agree
+on readiness semantics (`CONNECTED_UNAUTHENTICATED` → `SERVICE_READY`) and MTU (request 247, accept
+≥ 23, clamp ≤ 517). This is transport hardening: authentication remains explicitly false and no
+handshake, session key, replay protection, or encryption is introduced.
+
+**Testing.** `ServerBleDecisionsTest` (13 JVM tests) covers generation staleness, peer-admission
+ordering, and notification-completion dispatch (including the stale ladder and its precedence). The
+concurrency guarantees themselves are structural (one monitor over all shared state) and cannot be
+exercised by JVM unit tests — `G2cGattServer` constructs a main-looper `Handler` and so cannot be
+instantiated without Robolectric or a device; they are validated by code audit, compilation, and the
+physical two-device run. Hardware-only behaviors (real Binder-thread delivery, radio/controller
+delivery, actual advertising start/stop timing) are explicitly not covered by unit tests.
+
 ### Permission request policy (implemented in TEST-ONLY bridge)
 
 The Android app manifest already declares optional BLE hardware, legacy BLUETOOTH/BLUETOOTH_ADMIN capped at API 30, ACCESS_FINE_LOCATION capped at API 30, and Android 12+ BLUETOOTH_SCAN with `neverForLocation`, BLUETOOTH_CONNECT, and BLUETOOTH_ADVERTISE. App Gradle delegates both `targetSdk` and `minSdk` to Flutter (`flutter.targetSdkVersion` / `flutter.minSdkVersion`); this repository does not pin their resolved numeric values, so release/device validation must record them.
