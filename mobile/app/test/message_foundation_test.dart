@@ -112,6 +112,79 @@ void main() {
     );
   });
 
+  test('insert preserves the caller id and is idempotent (no duplicate on retry)',
+      () async {
+    final repository = memoryRepository();
+    final G2dMessage message = G2dMessage(
+      id: 'stable01',
+      conversationId: 'conv01',
+      body: 'retry me',
+      createdAtMillis: 10,
+      localStatus: G2dMessageLocalStatus.storedLocally,
+    );
+
+    final G2dMessage first = await repository.insert(message);
+    expect(first.id, 'stable01');
+    expect(await repository.listFor('conv01'), hasLength(1));
+
+    // Re-inserting the identical logical message is a no-op: same row, no duplicate.
+    final G2dMessage again = await repository.insert(message);
+    expect(again, message);
+    final List<G2dMessage> listed = await repository.listFor('conv01');
+    expect(listed, hasLength(1));
+    expect(listed.single.id, 'stable01');
+  });
+
+  test('insert rejects a different message reusing an existing id, leaving the original',
+      () async {
+    final repository = memoryRepository();
+    final G2dMessage original = G2dMessage(
+      id: 'dup',
+      conversationId: 'conv01',
+      body: 'original',
+      createdAtMillis: 10,
+      localStatus: G2dMessageLocalStatus.storedLocally,
+    );
+    await repository.insert(original);
+
+    final G2dMessage conflicting = G2dMessage(
+      id: 'dup',
+      conversationId: 'conv01',
+      body: 'different body',
+      createdAtMillis: 20,
+      localStatus: G2dMessageLocalStatus.storedLocally,
+    );
+    await expectLater(
+      repository.insert(conflicting),
+      throwsA(isA<G2dMessageException>()),
+    );
+    // No silent overwrite and no second row: the original is untouched.
+    final List<G2dMessage> listed = await repository.listFor('conv01');
+    expect(listed, hasLength(1));
+    expect(listed.single.body, 'original');
+  });
+
+  test('insert survives persistence/reload and still never claims delivery',
+      () async {
+    final store = G2dKeystoreMessageStore(channel: G2dIdentityChannel());
+    final G2dMessage message = G2dMessage(
+      id: 'persist01',
+      conversationId: 'conv01',
+      body: 'survives reload',
+      createdAtMillis: 10,
+      localStatus: G2dMessageLocalStatus.storedLocally,
+    );
+    await memoryRepository(store).insert(message);
+
+    // A fresh repository over the same store sees the identical message, and a
+    // re-insert after reload is still idempotent (no duplicate).
+    final List<G2dMessage> reloaded = await memoryRepository(store).listFor('conv01');
+    expect(reloaded.single, message);
+    expect(reloaded.single.localStatus, G2dMessageLocalStatus.storedLocally);
+    expect(await memoryRepository(store).insert(message), message);
+    expect(await memoryRepository(store).listFor('conv01'), hasLength(1));
+  });
+
   test('the encrypted store writes one document to the message slot only',
       () async {
     final store = G2dKeystoreMessageStore(channel: G2dIdentityChannel());

@@ -5,10 +5,13 @@ import 'message.dart';
 import 'message_store.dart';
 
 /// The message use cases the app has today: list for a conversation, append,
-/// and delete everything for a conversation.
+/// idempotent insert, and delete.
 ///
 /// No send path exists, because there is no transport. Every write here is a local
 /// write, and the returned message says exactly that through its `localStatus`.
+/// A stored message is never presented as delivered, and no method here performs a
+/// transport submission, a retry, or an acknowledgement — those belong to a future,
+/// separately authorised send path (see the G2-D messaging delivery-foundation ADR).
 class G2dMessageRepository {
   G2dMessageRepository({
     required this.store,
@@ -39,7 +42,7 @@ class G2dMessageRepository {
     return List<G2dMessage>.unmodifiable(matching);
   }
 
-  /// Stores [body] locally in [conversationId].
+  /// Stores [body] locally in [conversationId] under a freshly generated id.
   ///
   /// Throws [G2dMessageException] for an unusable body, and rethrows whatever the
   /// store throws — a failed write is never reported as saved, and nothing is
@@ -47,20 +50,20 @@ class G2dMessageRepository {
   Future<G2dMessage> append({
     required String conversationId,
     required String body,
-  }) {
-    return _serialize(() async {
-      final String trimmed = body.trim();
-      if (trimmed.isEmpty) {
-        throw const G2dMessageException('A message needs some text.');
-      }
-      if (trimmed.length > G2dMessage.maxBodyLength) {
-        throw G2dMessageException(
-          'A message must be at most ${G2dMessage.maxBodyLength} characters.',
-        );
-      }
-
-      final List<G2dMessage> all = List<G2dMessage>.of(await store.load());
-      final G2dMessage message = G2dMessage(
+  }) async {
+    final String trimmed = body.trim();
+    if (trimmed.isEmpty) {
+      throw const G2dMessageException('A message needs some text.');
+    }
+    if (trimmed.length > G2dMessage.maxBodyLength) {
+      throw G2dMessageException(
+        'A message must be at most ${G2dMessage.maxBodyLength} characters.',
+      );
+    }
+    // Build the message with a fresh stable id, then route it through the single
+    // idempotent write path so append and insert share one serialized insertion.
+    return insert(
+      G2dMessage(
         id: _newId(),
         conversationId: conversationId,
         body: trimmed,
@@ -68,7 +71,37 @@ class G2dMessageRepository {
         // The write below is what makes this true; if it throws, this value never
         // reaches the caller.
         localStatus: G2dMessageLocalStatus.storedLocally,
+      ),
+    );
+  }
+
+  /// Persists an already-formed [message], preserving its id. This is the idempotent
+  /// insertion primitive a future send/retry path would use so that resubmitting the
+  /// same logical message never creates a duplicate row.
+  ///
+  /// - No message with this id yet → the message is stored and returned.
+  /// - An identical message (same id and every field) already exists → no-op: the
+  ///   existing message is returned and nothing is rewritten.
+  /// - A *different* message already carries this id → rejected with
+  ///   [G2dMessageException]; an id is never silently reassigned to new content.
+  ///
+  /// A returned message means "stored on this device" only — never delivered. This
+  /// method performs no transport submission and no acknowledgement.
+  Future<G2dMessage> insert(G2dMessage message) {
+    return _serialize(() async {
+      final List<G2dMessage> all = List<G2dMessage>.of(await store.load());
+      final int existingIndex = all.indexWhere(
+        (G2dMessage m) => m.id == message.id,
       );
+      if (existingIndex != -1) {
+        final G2dMessage existing = all[existingIndex];
+        if (existing == message) {
+          return existing; // idempotent: the identical logical message is already stored
+        }
+        throw const G2dMessageException(
+          'A different message already uses this identifier.',
+        );
+      }
       all.add(message);
       await store.save(all);
       return message;
