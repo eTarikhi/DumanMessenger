@@ -50,15 +50,21 @@ internal class G2cGattLink(
 
     /**
      * Increment I-1a semantics: the message id of the **last outbound operation attempted since
-     * the most recent [connect]**, or `null` before the first operation. Assigned by [sendFrame]
-     * from the same id passed to fragmentation, before any event for that operation; deliberately
-     * NOT cleared when the outbound queue retires (completion, failure, timeout, disconnect,
-     * close), so a late `onCharacteristicWrite` still reports the id of the operation it belongs
-     * to. A newer id can only appear after [connect] resets this field or a later [sendFrame]
-     * overwrites it, so a retained id can never be a later operation's id. `null` renders as
-     * `msg=none`.
+     * the most recent [connect]**, or `null` before the first operation. Assigned by [sendFrame] /
+     * [releasePendingForMtu] from the same id passed to fragmentation, before any event for that
+     * operation; deliberately NOT cleared when the outbound queue retires (completion, failure,
+     * timeout, disconnect, close), so a late `onCharacteristicWrite` on the SAME connection still
+     * reports the id of the operation it belongs to.
+     *
+     * Increment 9: [writeOwner] records which GATT instance this id belongs to. A callback whose
+     * `gatt` is not [writeOwner] belongs to a different (older) connection; because Android gives no
+     * per-write operation token, its diagnostic events report `msg=stale` instead of this (possibly
+     * newer) id, so a cross-reconnect callback can never be falsely attributed to the current
+     * operation. `null` renders as `msg=none`.
      */
     private var outboundMessageId: Int? = null
+    /** The GATT instance whose last-attempted outbound operation owns [outboundMessageId]. */
+    private var writeOwner: BluetoothGatt? = null
     private var serviceDiscoveryHandled = false
     private var descriptorWritePending = false
     private var pendingWriteIndex: Int? = null
@@ -89,41 +95,54 @@ internal class G2cGattLink(
     val isTransportBusy: Boolean get() = outbound != null
 
     /**
-     * Increment I-1: shared correlation fields for write-path diagnostic events. Appends
-     * `queued`, `index` and `msg` exactly as the pre-existing inline expressions rendered them
-     * (queue size or `none`; current fragment index, or `none` when no fragment is in flight;
-     * the last attempted operation's message id, or `none` before the first sendFrame after a
-     * connect — see [outboundMessageId]). All values are bounded integers or short literals:
-     * no payload, address, or identity data.
+     * Increment 9: message-id attribution. The retained [outboundMessageId] is reported ONLY for a
+     * callback whose `callbackGatt` is the connection instance that owns it ([writeOwner]). A
+     * callback from a different/older connection reports `stale` so it is never falsely attributed
+     * to the current operation; a matching owner with no id yet reports `none`. Android's
+     * `onCharacteristicWrite` carries no application operation token, so per-write correlation is
+     * exact only within one connection (single in-flight) — across connections we degrade to `stale`.
      */
-    private fun writeDiag(vararg fields: Pair<String, Any?>): String {
+    private fun msgField(callbackGatt: BluetoothGatt?): String {
+        val owner = writeOwner
+        return attributeWriteMessageId(
+            callbackIsOwner = callbackGatt === owner,
+            ownerPresent = owner != null,
+            messageId = outboundMessageId,
+        )
+    }
+
+    /**
+     * Increment I-1: shared correlation fields for write-path diagnostic events. Appends
+     * `queued`, `index` and `msg` (the last attempted operation's message id, or `stale`/`none` per
+     * [msgField]) for the connection identified by [callbackGatt]. All values are bounded integers
+     * or short literals: no payload, address, or identity data.
+     */
+    private fun writeDiag(callbackGatt: BluetoothGatt?, vararg fields: Pair<String, Any?>): String {
         val queued = outbound?.size
         val index = if (queued == null || outboundIndex >= queued) "none" else outboundIndex
-        val msg = outboundMessageId?.toString() ?: "none"
         return diag(
             *fields,
             "queued" to (queued?.toString() ?: "none"),
             "index" to index,
-            "msg" to msg,
+            "msg" to msgField(callbackGatt),
         )
     }
 
     /**
      * Increment I-1b: compact rendering of the same correlation values as [writeDiag]
-     * (`q=`, `idx=`, `msg=` with identical `none` semantics) for events whose full-label
+     * (`q=`, `idx=`, `msg=` with identical `none`/`stale` semantics) for events whose full-label
      * detail exceeded the existing caps: `client_char_write_entry` (64-char UI ring) and
      * `client_timeout_fired` (96-char instrumentation/logcat event line). Formatting only:
      * no new state, no field value or meaning changes.
      */
-    private fun queueDiag(vararg fields: Pair<String, Any?>): String {
+    private fun queueDiag(callbackGatt: BluetoothGatt?, vararg fields: Pair<String, Any?>): String {
         val queued = outbound?.size
         val index = if (queued == null || outboundIndex >= queued) "none" else outboundIndex
-        val msg = outboundMessageId?.toString() ?: "none"
         return diag(
             *fields,
             "q" to (queued?.toString() ?: "none"),
             "idx" to index,
-            "msg" to msg,
+            "msg" to msgField(callbackGatt),
         )
     }
 
@@ -178,6 +197,7 @@ internal class G2cGattLink(
         outbound = null
         outboundIndex = 0
         outboundMessageId = null
+        writeOwner = null
         onEvent("client_connect_attempt", diag())
         publish(G2cLinkSnapshot(G2cLinkState.CONNECTING))
         armTimeout(CONNECT_TIMEOUT_MS, "connection_timeout")
@@ -386,6 +406,7 @@ internal class G2cGattLink(
                 onEvent(
                     "client_char_write_entry",
                     queueDiag(
+                        gatt,
                         "st" to status,
                         "pen" to (pendingWriteIndex?.toString() ?: "none"),
                         "cls" to closed.get(),
@@ -400,16 +421,16 @@ internal class G2cGattLink(
                     else -> null
                 }
                 if (staleReason != null) {
-                    onEvent("client_char_write_stale", writeDiag("reason" to staleReason))
+                    onEvent("client_char_write_stale", writeDiag(gatt, "reason" to staleReason))
                     return
                 }
                 pendingWriteIndex = null
                 if (status != BluetoothGatt.GATT_SUCCESS) {
-                    onEvent("client_char_write_error", writeDiag("status" to status))
+                    onEvent("client_char_write_error", writeDiag(gatt, "status" to status))
                     outbound = null; fail("gatt_write_failed"); return
                 }
                 outboundIndex++
-                onEvent("client_char_write_ok", writeDiag("status" to status, "next" to outboundIndex))
+                onEvent("client_char_write_ok", writeDiag(gatt, "status" to status, "next" to outboundIndex))
                 if (outboundIndex < (outbound?.size ?: 0)) armTimeout(TRANSPORT_TIMEOUT_MS, "transport_write_timeout")
                 writeNextFragment()
             }
@@ -436,6 +457,7 @@ internal class G2cGattLink(
             // I-1: record the id this frame was actually fragmented under before advancing
             // the counter, so every event for this operation reports the same stable value.
             outboundMessageId = nextMessageId
+            writeOwner = gatt
             nextMessageId = (nextMessageId + 1) and 0xffff
             outboundIndex = 0
             armTimeout(TRANSPORT_TIMEOUT_MS, "transport_write_timeout")
@@ -453,12 +475,12 @@ internal class G2cGattLink(
             return true
         }
         val active = gatt ?: run {
-            onEvent("client_write_prepare_failed", writeDiag("reason" to "gatt_null"))
+            onEvent("client_write_prepare_failed", writeDiag(gatt, "reason" to "gatt_null"))
             return false
         }
         val characteristic = active.getService(G2cGattProtocol.SERVICE_UUID)
             ?.getCharacteristic(G2cGattProtocol.DATA_CHARACTERISTIC_UUID) ?: run {
-            onEvent("client_write_prepare_failed", writeDiag("reason" to "characteristic_null"))
+            onEvent("client_write_prepare_failed", writeDiag(active, "reason" to "characteristic_null"))
             return false
         }
         characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
@@ -471,6 +493,7 @@ internal class G2cGattLink(
         onEvent(
             "client_write_call",
             writeDiag(
+                active,
                 "mtu" to negotiatedMtu,
                 "len" to fragments[outboundIndex].size,
             ),
@@ -478,11 +501,11 @@ internal class G2cGattLink(
         val accepted = try {
             active.writeCharacteristic(characteristic)
         } catch (_: SecurityException) {
-            onEvent("client_write_return", writeDiag("ret" to "security_exception"))
+            onEvent("client_write_return", writeDiag(active, "ret" to "security_exception"))
             pendingWriteIndex = null; outbound = null
             fail("permission_required"); return false
         }
-        onEvent("client_write_return", writeDiag("ret" to accepted))
+        onEvent("client_write_return", writeDiag(active, "ret" to accepted))
         if (!accepted) {
             pendingWriteIndex = null
             outbound = null
@@ -494,10 +517,18 @@ internal class G2cGattLink(
 
     private fun armTimeout(delay: Long, code: String) {
         cancelTimeout()
+        // Capture the connection this deadline belongs to; a stale timeout from an earlier connection
+        // reports msg=stale rather than attributing a newer operation's id.
+        val owner = gatt
         timeout = Runnable {
-            // Runs on the main-looper handler, but must still take the same monitor as the callbacks
-            // and @Synchronized mutators so a timeout never observes or mutates shared state concurrently.
             synchronized(this@G2cGattLink) {
+                // Runs on the main-looper handler, but must still take the same monitor as the callbacks
+                // and @Synchronized mutators so a timeout never observes or mutates shared state concurrently.
+                // Increment 9: a timeout armed for an earlier connection must never fail a newer one.
+                // connect()/fail()/disconnectFromRemote()/completion already cancel it, but a task that
+                // was already dispatched is skipped here if the connection instance has since changed.
+                // (owner == null covers the pre-assignment connection_timeout, which must still fire.)
+                if (owner != null && this.gatt !== owner) return@synchronized
                 // The pending operation identity is the `code` that armed the timeout; the
                 // write-queue fields are only meaningful for transport_write_timeout.
                 // I-1b: compact q/idx labels keep the full `t=` inside the 96-char logcat event
@@ -505,6 +536,7 @@ internal class G2cGattLink(
                 onEvent(
                     "client_timeout_fired",
                     queueDiag(
+                        owner,
                         "code" to code,
                         "pen" to (pendingWriteIndex?.toString() ?: "none"),
                     ),
@@ -599,6 +631,7 @@ internal class G2cGattLink(
         try {
             outbound = G2cFragmentation.split(frame, negotiatedMtu, nextMessageId)
             outboundMessageId = nextMessageId
+            writeOwner = gatt
             nextMessageId = (nextMessageId + 1) and 0xffff
             outboundIndex = 0
             armTimeout(TRANSPORT_TIMEOUT_MS, "transport_write_timeout")

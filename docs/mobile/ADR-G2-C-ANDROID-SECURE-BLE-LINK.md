@@ -136,6 +136,53 @@ instantiated without Robolectric or a device; they are validated by code audit, 
 physical two-device run. Hardware-only behaviors (real Binder-thread delivery, radio/controller
 delivery, actual advertising start/stop timing) are explicitly not covered by unit tests.
 
+### Client connection-generation ownership and late-callback correlation (Increment 9)
+
+**Connection-generation ownership (client).** The client already rejected stale GATT callbacks by
+comparing the callback's `gatt` argument to the instance it currently owns (`this.gatt !== gatt`) in
+every `BluetoothGattCallback` method, and `connect()` allocates a fresh `BluetoothGatt` per attempt.
+That identity check is the client's per-connection callback ownership and is sufficient to prevent an
+old connection's callback from **mutating** a newer connection's state — verified across disconnect
+before/at/after SERVICE_READY, during MTU negotiation, during a fragmented write, and across repeated
+connect/close cycles (each `connect()` resets `closed`, the MTU gate, `mtuPending`, both timers, the
+reassembler, and the outbound queue). No automatic reconnect is introduced; lifecycle ownership stays
+deterministic and caller-driven.
+
+**Stale-timeout isolation.** The MTU-negotiation timer was already generation/instance-guarded. The
+transport and setup deadline (`armTimeout`) now additionally captures the owning `gatt` at arm time and
+no-ops if the connection instance has since changed, so a Handler task dispatched for an earlier
+connection can never fail a newer one (belt-and-suspenders on top of `cancelTimeout()` at every
+terminal transition).
+
+**Message-correlation fix (the confirmed defect).** The I‑1a design retained `outboundMessageId` across
+queue retirement so a late callback on the *same* connection still reported its operation id. But
+after a **reconnect**, a late callback from the previous connection was correctly *rejected*
+(`not_our_gatt`) while its diagnostic still printed the **new** connection's retained id — a false
+attribution. The fix ties the id to its owning connection instance: a new `writeOwner` field records
+which `BluetoothGatt` the last-attempted operation belongs to (set in `sendFrame`/`releasePendingForMtu`,
+cleared only in `connect()`), and every write-path event renders `msg` via the pure
+`attributeWriteMessageId(callbackIsOwner, ownerPresent, messageId)`: the real id when the callback's
+`gatt` is the owner, `none` before any operation on the connection, and `stale` for a non-owner
+callback. `onCharacteristicWrite` entry/stale/error/ok, the write call/return, and the timeout event
+all pass the callback's `gatt`. This prevents incorrect message attribution without inventing an
+operation token Android does not return.
+
+**Residual limitation (documented, not eliminated).** Android's `onCharacteristicWrite` carries no
+application-defined write token — only the `BluetoothGatt` instance and characteristic. Correlation is
+therefore **exact within one connection** (single-in-flight means at most one operation owns the id at
+a time) and **connection-scoped across reconnects** (a callback from a prior `gatt` is now marked
+`stale` rather than mis-attributed). A hypothetical duplicate/late callback for an *earlier* operation
+on the *same still-active* `gatt` cannot be distinguished from the current one and would report the
+current id; this is not reachable under the single-in-flight + terminal-state model but is stated as
+the irreducible platform limit. No claim is made that a callback can always be tied to a specific
+write beyond its connection.
+
+**Preserved.** I‑1/I‑1a/I‑1b diagnostics, frame encoding/fragmentation/reassembly, MTU gate and default
+23 fallback, `WRITE_TYPE_DEFAULT`, single-in-flight, MethodChannel/EventChannel contracts, payload
+withholding, and explicit unauthenticated status are unchanged. The `msg` field gains one additional
+rendered value (`stale`); Dart validates diagnostic `detail` by length only, so no decoding contract
+changed.
+
 ### Permission request policy (implemented in TEST-ONLY bridge)
 
 The Android app manifest already declares optional BLE hardware, legacy BLUETOOTH/BLUETOOTH_ADMIN capped at API 30, ACCESS_FINE_LOCATION capped at API 30, and Android 12+ BLUETOOTH_SCAN with `neverForLocation`, BLUETOOTH_CONNECT, and BLUETOOTH_ADVERTISE. App Gradle delegates both `targetSdk` and `minSdk` to Flutter (`flutter.targetSdkVersion` / `flutter.minSdkVersion`); this repository does not pin their resolved numeric values, so release/device validation must record them.
