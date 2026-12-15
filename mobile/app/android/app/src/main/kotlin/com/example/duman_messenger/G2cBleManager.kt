@@ -381,7 +381,9 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
         val g2cServer = G2cGattServer(
             appContext,
             onState = { next -> if (session == serverSession) publishSnapshot(ROLE_SERVER, next) },
-            // TEST-ONLY transport validation; never forwarded to production messaging.
+            // Inbound frames feed the frame pipe: diagnostics AND the Increment 11 application
+            // message transport (frame type 40). Unauthenticated — a received frame is not
+            // delivery, identity, or trust, and the pipe forwards every valid type without judgment.
             onFrame = { frame ->
                 if (session == serverSession) recordReceivedFrame(ROLE_SERVER, frame)
             },
@@ -414,7 +416,9 @@ internal class G2cBleManager(private val activity: Activity) : EventChannel.Stre
             val newLink = G2cGattLink(
                 appContext,
                 onState = { next -> if (session == clientSession) publishSnapshot(ROLE_CLIENT, next) },
-                // TEST-ONLY inbound diagnostics; never forwarded to production messaging.
+                // Inbound frames feed the frame pipe: diagnostics AND the Increment 11 application
+                // message transport (frame type 40). Unauthenticated — a received frame is not
+                // delivery, identity, or trust, and the pipe forwards every valid type without judgment.
                 onMessage = { frame ->
                     if (session == clientSession) recordReceivedFrame(ROLE_CLIENT, frame)
                 },

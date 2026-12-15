@@ -1,0 +1,292 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../messages/g2d_message_envelope.dart';
+import '../messages/message.dart';
+import '../messages/message_repository.dart';
+import '../messages/message_store.dart';
+import 'g2d_message_transport.dart';
+
+/// Application-level message send / receive / acknowledge service for one conversation.
+///
+/// **Unauthenticated transport only.** This class carries unencrypted envelopes over a
+/// [G2dMessageTransport] and manages an application-level acknowledgement. An ack proves
+/// only that a peer implementation following this protocol processed the message; it is
+/// NOT authentication, encryption, integrity, replay protection, or a delivery guarantee,
+/// and it resists nothing against a malicious active peer. No word here should be read as
+/// "secure", "trusted", or "encrypted".
+///
+/// Guarantees it does provide (all app-layer, all testable):
+/// * **Persist-before-send** — a message is written to [repository] (encrypted store)
+///   before any transport submission; a submission failure never deletes it.
+/// * **Stable identity** — a retry re-sends the SAME logical message id; it never mints a
+///   new message. [G2dMessageRepository.receiveRemote] deduplicates on that id.
+/// * **Persist-before-ack** — an inbound message is stored (or recognised as an already
+///   stored duplicate) before an ack is emitted; a failed ack send does not cause a second
+///   insert on the sender's retry.
+/// * **Bounded retry** — at most [maxSendAttempts] attempts with a bounded ack deadline; no
+///   indefinite retry and no automatic reconnect.
+/// * **Generation isolation** — every async callback/timer is tagged with a connection
+///   generation; [reset] (on disconnect) invalidates them so a stale callback can never
+///   advance a newer session's message.
+class G2dMessageDelivery extends ChangeNotifier {
+  G2dMessageDelivery({
+    required this.repository,
+    required this.transport,
+    required this.conversationId,
+    int Function()? nowMillis,
+    this.maxSendAttempts = 3,
+    this.maxPending = 32,
+    Duration? ackTimeout,
+    Duration? retryDelay,
+  })  : _nowMillis = nowMillis ?? _systemMillis,
+        _ackTimeout = ackTimeout ?? const Duration(seconds: 20),
+        _retryDelay = retryDelay ?? const Duration(seconds: 2);
+
+  final G2dMessageRepository repository;
+  final G2dMessageTransport transport;
+  final String conversationId;
+  final int maxSendAttempts;
+  final int maxPending;
+  final Duration _ackTimeout;
+  final Duration _retryDelay;
+  final int Function() _nowMillis;
+
+  final Map<String, _PendingSend> _pending = <String, _PendingSend>{};
+  StreamSubscription<Uint8List>? _inboundSub;
+  int _generation = 0;
+  bool _disposed = false;
+
+  /// Number of outbound messages currently awaiting acceptance or acknowledgement.
+  int get pendingCount => _pending.length;
+
+  /// Begins listening for inbound envelopes. Idempotent.
+  void start() {
+    if (_inboundSub != null || _disposed) return;
+    _inboundSub = transport.inboundEnvelopes.listen(
+      _onInbound,
+      onError: (Object _) {},
+    );
+  }
+
+  /// Submits a new message: persist first, then attempt the transport. Returns the stored
+  /// message, or throws [G2dMessageException] if persistence itself failed (nothing was
+  /// submitted in that case). A body too large for one envelope is still persisted locally
+  /// and marked [G2dDeliveryStatus.failed] (not submitted), never silently dropped.
+  Future<G2dMessage> send(String body) async {
+    final G2dMessage stored = await repository.append(
+      conversationId: conversationId,
+      body: body,
+    );
+    await _submitNew(stored);
+    return stored;
+  }
+
+  Future<void> _submitNew(G2dMessage stored) async {
+    final Uint8List envelope;
+    try {
+      envelope = G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: stored.id,
+        conversationId: stored.conversationId,
+        body: stored.body,
+      );
+    } on FormatException {
+      // Too large / not encodable for one frame: keep the local copy, mark not-submitted.
+      await _safeMark(stored.id, G2dDeliveryStatus.failed);
+      _notify();
+      return;
+    }
+    if (_pending.length >= maxPending) {
+      await _safeMark(stored.id, G2dDeliveryStatus.failed);
+      _notify();
+      return;
+    }
+    await _safeMark(stored.id, G2dDeliveryStatus.pendingTransport);
+    final _PendingSend record = _PendingSend(
+      id: stored.id,
+      envelope: envelope,
+      generation: _generation,
+    );
+    _pending[stored.id] = record;
+    _notify();
+    await _attempt(record);
+  }
+
+  /// Re-sends an already-persisted message under its original id (bounded attempts reset).
+  Future<void> retry(String messageId) async {
+    final _PendingSend? existing = _pending[messageId];
+    if (existing != null) {
+      existing.attempts = 0;
+      _schedule(existing, Duration.zero);
+      return;
+    }
+    final List<G2dMessage> all = await repository.listFor(conversationId);
+    final G2dMessage? message =
+        all.where((G2dMessage m) => m.id == messageId).firstOrNull;
+    if (message == null) return;
+    await _submitNew(message);
+  }
+
+  Future<void> _attempt(_PendingSend record) async {
+    if (_disposed || record.generation != _generation) return;
+    if (!transport.isReady) {
+      _scheduleNext(record, 'not-ready');
+      return;
+    }
+    final G2dSendResult result = await transport.send(record.envelope);
+    if (_disposed || record.generation != _generation) return;
+    switch (result) {
+      case G2dSendResult.accepted:
+        record.attempts += 1;
+        await _safeMark(record.id, G2dDeliveryStatus.transportAccepted);
+        _notify();
+        _startAckTimer(record);
+        break;
+      case G2dSendResult.busy:
+      case G2dSendResult.unavailable:
+      case G2dSendResult.disconnected:
+      case G2dSendResult.failed:
+        _scheduleNext(record, result.name);
+        break;
+    }
+  }
+
+  void _scheduleNext(_PendingSend record, String reason) {
+    record.attempts += 1;
+    if (record.attempts >= maxSendAttempts) {
+      _pending.remove(record.id);
+      unawaited(_safeMark(record.id, G2dDeliveryStatus.failed).then((_) => _notify()));
+      return;
+    }
+    _schedule(record, _retryDelay);
+  }
+
+  void _schedule(_PendingSend record, Duration delay) {
+    record.timer?.cancel();
+    final int generation = record.generation;
+    record.timer = Timer(delay, () {
+      if (_disposed || generation != _generation) return;
+      unawaited(_attempt(record));
+    });
+  }
+
+  void _startAckTimer(_PendingSend record) {
+    record.timer?.cancel();
+    final int generation = record.generation;
+    record.timer = Timer(_ackTimeout, () {
+      if (_disposed || generation != _generation) return;
+      // No acknowledgement within the deadline: bounded retry under the same id, which the
+      // receiver deduplicates. Exhausting attempts marks the message failed (not delivered).
+      _scheduleNext(record, 'ack-timeout');
+    });
+  }
+
+  // --- inbound ------------------------------------------------------------
+
+  Future<void> _onInbound(Uint8List bytes) async {
+    if (_disposed) return;
+    final int generation = _generation;
+    final G2dMessageEnvelope envelope;
+    try {
+      envelope = G2dMessageEnvelopeCodec.decode(bytes);
+    } on FormatException {
+      // Malformed / unsupported / oversized: reject, never acknowledge, never insert.
+      return;
+    }
+    if (envelope.isAck) {
+      _handleAck(envelope.messageId, envelope.conversationId);
+      return;
+    }
+    // Message: persist-before-ack, keyed on the stable id.
+    final G2dMessage inbound = G2dMessage(
+      id: envelope.messageId,
+      conversationId: envelope.conversationId,
+      body: envelope.body!,
+      createdAtMillis: _nowMillis(),
+      localStatus: G2dMessageLocalStatus.storedLocally,
+    );
+    final G2dReceiveOutcome outcome;
+    try {
+      outcome = await repository.receiveRemote(inbound);
+    } on G2dMessageException {
+      return; // storage failure: do not acknowledge a message we could not persist.
+    }
+    if (_disposed || generation != _generation) return;
+    if (outcome == G2dReceiveOutcome.conflict) {
+      // Same id, different content: leave the original untouched and do not ack.
+      return;
+    }
+    // stored or duplicate → acknowledge (a lost ack is recovered on the sender's retry).
+    final Uint8List ack = G2dMessageEnvelopeCodec.encodeAck(
+      messageId: envelope.messageId,
+      conversationId: envelope.conversationId,
+    );
+    await transport.send(ack); // A failed ack send is harmless: the retry dedups to duplicate.
+    _notify();
+  }
+
+  void _handleAck(String messageId, String ackConversationId) {
+    final _PendingSend? record = _pending[messageId];
+    if (record == null) return; // unrelated / already resolved / stale ack: ignore.
+    if (record.generation != _generation) return;
+    record.timer?.cancel();
+    _pending.remove(messageId);
+    unawaited(_safeMark(messageId, G2dDeliveryStatus.receivedRemotelyUnverified)
+        .then((_) => _notify()));
+  }
+
+  // --- lifecycle ----------------------------------------------------------
+
+  /// Invalidates every in-flight attempt/timer and clears the pending set. Called when the
+  /// transport link goes down; locally persisted messages keep their last honest status and
+  /// can be retried manually once a link exists. No reconnect is attempted.
+  void reset() {
+    _generation += 1;
+    for (final _PendingSend record in _pending.values) {
+      record.timer?.cancel();
+    }
+    _pending.clear();
+    _notify();
+  }
+
+  Future<void> _safeMark(String id, G2dDeliveryStatus status) async {
+    try {
+      await repository.markDelivery(id, status);
+    } on G2dMessageException {
+      // The message was deleted or is otherwise gone: nothing to update. Never recreate it.
+    }
+  }
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    for (final _PendingSend record in _pending.values) {
+      record.timer?.cancel();
+    }
+    _pending.clear();
+    unawaited(_inboundSub?.cancel());
+    _inboundSub = null;
+    super.dispose();
+  }
+
+  static int _systemMillis() => DateTime.now().millisecondsSinceEpoch;
+}
+
+class _PendingSend {
+  _PendingSend({
+    required this.id,
+    required this.envelope,
+    required this.generation,
+  });
+
+  final String id;
+  final Uint8List envelope;
+  final int generation;
+  int attempts = 0;
+  Timer? timer;
+}

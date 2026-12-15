@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'app.dart';
+import 'ble/g2c_ble_bridge.dart';
 import 'conversations/conversation_repository.dart';
 import 'conversations/conversation_store_android.dart';
 import 'identity/identity_channel.dart';
@@ -12,6 +13,7 @@ import 'messages/message_store_android.dart';
 import 'identity/identity_runtime_controller.dart';
 import 'identity/peer_binding_repository.dart';
 import 'identity/peer_binding_store.dart';
+import 'messaging/g2d_message_transport.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -65,12 +67,21 @@ void main() {
     store: G2dKeystorePeerBindingStore(channel: G2dIdentityChannel()),
   );
 
+  // The application message transport rides the existing G2-C BLE link. It is a
+  // dedicated bridge instance so it never couples to the diagnostic screen's own
+  // bridge. It is UNAUTHENTICATED and UNENCRYPTED: a ready transport proves only a
+  // local GATT link, never that a peer received anything. On a platform without the
+  // G2-C service (iOS today) readiness is simply false and messages stay local.
+  final messageTransport = G2cBleMessageTransport(G2cBleBridge());
+  messageTransport.start();
+
   runApp(
     DumanMessengerApp(
       identityRuntime: identityRuntime,
       conversationRepository: conversationRepository,
       messageRepository: messageRepository,
       peerBindingRepository: peerBindingRepository,
+      messageTransport: messageTransport,
     ),
   );
 }

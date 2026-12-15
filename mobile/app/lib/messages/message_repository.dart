@@ -4,14 +4,28 @@ import 'dart:math';
 import 'message.dart';
 import 'message_store.dart';
 
-/// The message use cases the app has today: list for a conversation, append,
-/// idempotent insert, and delete.
+/// The message persistence use cases: list, append, idempotent insert, delete, and the
+/// delivery-metadata updates the application send path needs.
 ///
-/// No send path exists, because there is no transport. Every write here is a local
-/// write, and the returned message says exactly that through its `localStatus`.
-/// A stored message is never presented as delivered, and no method here performs a
-/// transport submission, a retry, or an acknowledgement — those belong to a future,
-/// separately authorised send path (see the G2-D messaging delivery-foundation ADR).
+/// This class still performs **no transport submission and no acknowledgement** itself.
+/// It is the single, serialized persistence point that `G2dMessageDelivery` (the send /
+/// receive service) drives: persist-before-send, `markDelivery` for the sender's
+/// lifecycle, and `receiveRemote` for the receiver's dedup. Keeping every write here
+/// means the delivery service can never bypass encrypted storage or create a competing
+/// source of truth. A returned message means "stored on this device" — never delivered.
+enum G2dReceiveOutcome {
+  /// A new logical message was stored for the first time.
+  stored,
+
+  /// The same logical message (same id and content) was already stored; no write, no
+  /// duplicate row. The receiver still acknowledges it.
+  duplicate,
+
+  /// The id already carries *different* content; the original is left untouched and the
+  /// receiver must not acknowledge.
+  conflict,
+}
+
 class G2dMessageRepository {
   G2dMessageRepository({
     required this.store,
@@ -105,6 +119,62 @@ class G2dMessageRepository {
       all.add(message);
       await store.save(all);
       return message;
+    });
+  }
+
+  /// Updates only the delivery lifecycle of the stored message with [messageId], leaving
+  /// its id, conversation, body, timestamp and local status untouched. This is how the
+  /// send path advances `pendingTransport → transportAccepted → receivedRemotelyUnverified`
+  /// (or `failed`) without ever creating a second logical row.
+  ///
+  /// Throws [G2dMessageException] when the id is unknown (for example the message was
+  /// deleted while a transport callback was in flight) — a status update never resurrects
+  /// or rewrites a message that is gone.
+  Future<G2dMessage> markDelivery(
+    String messageId,
+    G2dDeliveryStatus status,
+  ) {
+    return _serialize(() async {
+      final List<G2dMessage> all = List<G2dMessage>.of(await store.load());
+      final int index = all.indexWhere((G2dMessage m) => m.id == messageId);
+      if (index == -1) {
+        throw const G2dMessageException(
+          'No message with that identifier exists.',
+        );
+      }
+      final G2dMessage updated = all[index].withDeliveryStatus(status);
+      all[index] = updated;
+      await store.save(all);
+      return updated;
+    });
+  }
+
+  /// Persists one inbound remote message exactly once, keyed on its stable id.
+  ///
+  /// * Unknown id → stored as a new message → [G2dReceiveOutcome.stored].
+  /// * Same id with the same conversation and body → no write → [G2dReceiveOutcome.duplicate]
+  ///   (the receiver still acknowledges, so a lost ACK can be recovered on retry).
+  /// * Same id with different content → [G2dReceiveOutcome.conflict]; the original is never
+  ///   overwritten and the receiver must not acknowledge.
+  ///
+  /// The caller supplies the already-decoded message (id/conversation/body from the
+  /// envelope, plus this device's arrival time). No transport action happens here.
+  Future<G2dReceiveOutcome> receiveRemote(G2dMessage message) {
+    return _serialize(() async {
+      final List<G2dMessage> all = List<G2dMessage>.of(await store.load());
+      final int index = all.indexWhere((G2dMessage m) => m.id == message.id);
+      if (index != -1) {
+        final G2dMessage existing = all[index];
+        final bool sameLogicalContent =
+            existing.conversationId == message.conversationId &&
+                existing.body == message.body;
+        return sameLogicalContent
+            ? G2dReceiveOutcome.duplicate
+            : G2dReceiveOutcome.conflict;
+      }
+      all.add(message);
+      await store.save(all);
+      return G2dReceiveOutcome.stored;
     });
   }
 

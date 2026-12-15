@@ -35,6 +35,47 @@ enum G2dMessageLocalStatus {
   }
 }
 
+/// Application-level transport lifecycle of a message the sender has handed to a
+/// transport. This is *transport reliability* bookkeeping, never a security claim.
+///
+/// The states are deliberately worded so none of them overstates what happened:
+/// * [none] — no transport submission has been attempted (every message stored
+///   before this feature, and every inbound message, is [none]).
+/// * [pendingTransport] — the message is persisted locally and queued/submitted,
+///   but the local transport has not yet accepted it.
+/// * [transportAccepted] — the local GATT write/notification was accepted and
+///   queued for transmission. This is NOT delivery: it says nothing about the peer.
+/// * [receivedRemotelyUnverified] — the remote *application* returned an
+///   application-level acknowledgement for this exact message id. That ack is
+///   UNAUTHENTICATED in this build: it proves a peer implementation following this
+///   protocol processed the message, nothing about the peer's identity, and it
+///   resists nothing against a malicious active peer.
+/// * [failed] — submission failed or was abandoned after a bounded retry.
+enum G2dDeliveryStatus {
+  none('none'),
+  pendingTransport('pending_transport'),
+  transportAccepted('transport_accepted'),
+  receivedRemotelyUnverified('received_remotely_unverified'),
+  failed('failed');
+
+  const G2dDeliveryStatus(this.wireName);
+
+  final String wireName;
+
+  /// Decodes a persisted value. An absent value is [none] (backward compatible with
+  /// records written before this feature). Any *present but unknown* value is rejected
+  /// rather than silently repaired, matching the strict-decode rule for this model.
+  static G2dDeliveryStatus fromWire(Object? value) {
+    if (value == null) return none;
+    for (final G2dDeliveryStatus status in values) {
+      if (status.wireName == value) {
+        return status;
+      }
+    }
+    throw FormatException('Unknown message delivery status $value.');
+  }
+}
+
 class G2dMessage {
   G2dMessage({
     required this.id,
@@ -42,6 +83,7 @@ class G2dMessage {
     required this.body,
     required this.createdAtMillis,
     required this.localStatus,
+    this.deliveryStatus = G2dDeliveryStatus.none,
   }) {
     if (id.isEmpty || id.length > maxIdLength || !_idPattern.hasMatch(id)) {
       throw const FormatException('A message id is a short lowercase identifier.');
@@ -80,12 +122,29 @@ class G2dMessage {
   final int createdAtMillis;
   final G2dMessageLocalStatus localStatus;
 
+  /// Application transport lifecycle. Mutable metadata about what the sender did with
+  /// this message; it is **not** part of the logical identity, so [operator ==] and
+  /// [hashCode] intentionally exclude it. Two records that differ only in delivery
+  /// status are the same logical message.
+  final G2dDeliveryStatus deliveryStatus;
+
   G2dMessage withStatus(G2dMessageLocalStatus status) => G2dMessage(
         id: id,
         conversationId: conversationId,
         body: body,
         createdAtMillis: createdAtMillis,
         localStatus: status,
+        deliveryStatus: deliveryStatus,
+      );
+
+  /// Returns a copy carrying [status] as its delivery lifecycle, preserving identity.
+  G2dMessage withDeliveryStatus(G2dDeliveryStatus status) => G2dMessage(
+        id: id,
+        conversationId: conversationId,
+        body: body,
+        createdAtMillis: createdAtMillis,
+        localStatus: localStatus,
+        deliveryStatus: status,
       );
 
   Map<String, Object?> toMap() => <String, Object?>{
@@ -95,6 +154,9 @@ class G2dMessage {
         'body': body,
         'createdAtMillis': createdAtMillis,
         'localStatus': localStatus.wireName,
+        // Always written; read back as [G2dDeliveryStatus.none] when absent so records
+        // stored before this field existed decode unchanged (no migration).
+        'deliveryStatus': deliveryStatus.wireName,
       };
 
   factory G2dMessage.fromMap(Object? value) {
@@ -120,9 +182,14 @@ class G2dMessage {
       body: body,
       createdAtMillis: created,
       localStatus: G2dMessageLocalStatus.fromWire(value['localStatus']),
+      deliveryStatus: G2dDeliveryStatus.fromWire(value['deliveryStatus']),
     );
   }
 
+  /// Logical identity: two messages are equal when their id, conversation, body,
+  /// creation time and local status match. Delivery lifecycle is transport metadata and
+  /// is deliberately excluded, so a retry that only advances [deliveryStatus] is still
+  /// the *same* message for idempotent insertion and deduplication.
   @override
   bool operator ==(Object other) =>
       other is G2dMessage &&

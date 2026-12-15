@@ -1,4 +1,6 @@
 // import 'package:flutter/foundation.dart';
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'app_routes.dart';
@@ -7,6 +9,8 @@ import 'ble/ble_discovery_bridge.dart';
 import 'ble/g2c_ble_bridge.dart';
 import 'conversations/conversation_repository.dart';
 import 'messages/message_repository.dart';
+import 'messaging/g2d_message_delivery.dart';
+import 'messaging/g2d_message_transport.dart';
 import 'screens/conversation_detail_screen.dart';
 import 'identity/identity_runtime_controller.dart';
 import 'screens/ble_diagnostic_screen.dart';
@@ -30,11 +34,17 @@ class DumanMessengerApp extends StatefulWidget {
     this.conversationRepository,
     this.messageRepository,
     this.peerBindingRepository,
+    this.messageTransport,
   });
 
   final BleDiagnosticApi? bleDiagnosticApi;
   final BleDiscoveryApi? bleDiscoveryApi;
   final G2cBleApi? g2cBleApi;
+
+  /// The application message transport (an unauthenticated, unencrypted G2-C BLE link).
+  /// Optional so tests and secondary entry points build the app local-only; when present,
+  /// opening a conversation wires a delivery service scoped to that screen's lifetime.
+  final G2dMessageTransport? messageTransport;
 
   /// The application's single identity runtime, created in `main`.
   ///
@@ -88,10 +98,11 @@ class _DumanMessengerAppState extends State<DumanMessengerApp> {
               final Object? arguments = settings.arguments;
               return MaterialPageRoute<void>(
                 settings: settings,
-                builder: (BuildContext context) => ConversationDetailScreen(
-                  conversationId: arguments is String ? arguments : null,
+                builder: (BuildContext context) => _ConversationDeliveryScope(
+                  transport: widget.messageTransport,
+                  repository: widget.messageRepository,
                   conversationRepository: widget.conversationRepository,
-                  messageRepository: widget.messageRepository,
+                  conversationId: arguments is String ? arguments : null,
                 ),
               );
             }
@@ -136,6 +147,75 @@ class _DumanMessengerAppState extends State<DumanMessengerApp> {
         brightness: brightness,
       ),
       useMaterial3: true,
+    );
+  }
+}
+
+/// Owns one [G2dMessageDelivery] for the lifetime of a single conversation screen.
+///
+/// The delivery is created when the conversation is opened and disposed when it is
+/// closed, so its bounded retry/ack timers can never outlive the conversation that
+/// owns them. On a link-down transition it calls [G2dMessageDelivery.reset] to
+/// invalidate in-flight attempts; it never attempts an automatic reconnect. When no
+/// transport, repository, or conversation id is available it wires nothing and the
+/// screen stays local-only (the honest default).
+class _ConversationDeliveryScope extends StatefulWidget {
+  const _ConversationDeliveryScope({
+    required this.transport,
+    required this.repository,
+    required this.conversationRepository,
+    required this.conversationId,
+  });
+
+  final G2dMessageTransport? transport;
+  final G2dMessageRepository? repository;
+  final G2dConversationRepository? conversationRepository;
+  final String? conversationId;
+
+  @override
+  State<_ConversationDeliveryScope> createState() =>
+      _ConversationDeliveryScopeState();
+}
+
+class _ConversationDeliveryScopeState extends State<_ConversationDeliveryScope> {
+  G2dMessageDelivery? _delivery;
+  StreamSubscription<bool>? _linkSub;
+
+  @override
+  void initState() {
+    super.initState();
+    final G2dMessageTransport? transport = widget.transport;
+    final G2dMessageRepository? repository = widget.repository;
+    final String? conversationId = widget.conversationId;
+    if (transport == null || repository == null || conversationId == null) {
+      return; // local-only: no transport submission is possible or claimed.
+    }
+    final G2dMessageDelivery delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: transport,
+      conversationId: conversationId,
+    );
+    delivery.start();
+    _linkSub = transport.linkUp.listen((bool up) {
+      if (!up) delivery.reset();
+    });
+    _delivery = delivery;
+  }
+
+  @override
+  void dispose() {
+    _linkSub?.cancel();
+    _delivery?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ConversationDetailScreen(
+      conversationId: widget.conversationId,
+      conversationRepository: widget.conversationRepository,
+      messageRepository: widget.repository,
+      delivery: _delivery,
     );
   }
 }

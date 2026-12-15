@@ -38,6 +38,15 @@ import org.junit.runner.RunWith
 /** G2-C frame type used by this test. Validation framing only; the value carries no meaning. */
 private const val FRAME_TYPE = 1
 
+/**
+ * Application message envelope frame type (Increment 11). Mirrors the Dart `g2dAppFrameType`
+ * exactly (40) so the physical run carries the SAME frame type the production Dart transport
+ * bridge uses, and stays distinct from the diagnostic [FRAME_TYPE] so the existing ping-pong
+ * contract is untouched. The payload is an [AppEnvelope] — an UNAUTHENTICATED, UNENCRYPTED
+ * application-level protocol signal, not a security mechanism.
+ */
+private const val APP_FRAME_TYPE = 40
+
 /** The protocol payload ceiling, so the reassembly round cannot fit in a single fragment. */
 private const val LARGE_PAYLOAD_BYTES = 512
 
@@ -110,12 +119,23 @@ class G2cTwoDeviceInstrumentedTest {
     private val events = CopyOnWriteArrayList<String>()
     private val signal = Signal()
 
+    /** Application envelope frames (type [APP_FRAME_TYPE]) — tracked apart so the
+     *  diagnostic [FRAME_TYPE] ping-pong and its `inbound=2` accounting stay intact. */
+    private val appFrames = CopyOnWriteArrayList<ReceivedFrame>()
+
+    /** Test-local application store: logical message id -> body. Proves the receiver
+     *  persists a message exactly once (dedup) before acknowledging it. */
+    private val persisted = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     /** Frames that arrive after teardown began. Must stay empty. */
     private val lateFrames = AtomicInteger(0)
     private val closedFlag = AtomicBoolean(false)
 
     /** Index of the next inbound frame expected by the ping-pong sequence. */
     private var receivedIndex = 0
+
+    /** Index of the next inbound application envelope expected by the app sequence. */
+    private var appReceivedIndex = 0
 
     private var server: G2cGattServer? = null
     private var link: G2cGattLink? = null
@@ -125,8 +145,11 @@ class G2cTwoDeviceInstrumentedTest {
     fun resetRecorders() {
         snapshots.clear()
         frames.clear()
+        appFrames.clear()
+        persisted.clear()
         events.clear()
         receivedIndex = 0
+        appReceivedIndex = 0
         lateFrames.set(0)
         closedFlag.set(false)
     }
@@ -224,14 +247,65 @@ class G2cTwoDeviceInstrumentedTest {
         )
         // The peer must receive the whole message, so let the notification queue drain first.
         awaitTransportIdle("peripheral") { gattServer.isTransportBusy }
-        // The central closes only after it has received and verified its copy of round 2, so
+
+        // --- Increment 11: application message envelope + ACK over real BLE ---
+        runPeripheralApplicationRounds(gattServer)
+
+        // The central closes only after it has received and verified its copy of every round, so
         // observing its disconnect is the deterministic end of the exchange: no fragment can still
-        // be in flight toward it. Tearing the server down earlier would race that last delivery.
+        // be in flight toward it. Tearing the server down any earlier would race that last delivery.
         awaitPeerTeardown()
 
         assertCleanTeardown(Role.PERIPHERAL, gattServer::stop) {
             gattServer.sendFrame(FRAME_TYPE, byteArrayOf(1))
         }
+    }
+
+    /**
+     * The peripheral is the application-message RECEIVER. For each inbound envelope it persists
+     * the message exactly once into a test-local store (keyed on the stable id), and only then
+     * returns an application-level acknowledgement. The duplicate round must not create a second
+     * stored copy yet must still be acknowledged. This proves persist-before-ack and application
+     * deduplication over a real link; it is NOT authentication, encryption or delivery proof.
+     */
+    private fun runPeripheralApplicationRounds(gattServer: G2cGattServer) {
+        handleAppMessage(gattServer, APP_SMALL_ID, "small")
+        handleAppMessage(gattServer, APP_SMALL_ID, "duplicate")
+        handleAppMessage(gattServer, APP_LARGE_ID, "large")
+        // After the three rounds the receiver application must hold exactly two distinct
+        // messages (the duplicate re-sent the first id), never three.
+        assertEquals(
+            "the receiver must not store the duplicate id twice",
+            2,
+            persisted.size,
+        )
+    }
+
+    private fun handleAppMessage(gattServer: G2cGattServer, expectedId: String, what: String) {
+        val arrived = signal.await(LARGE_FRAME_TIMEOUT_MS) { appFrames.size > appReceivedIndex }
+        if (!arrived) {
+            fail("no inbound $what application message within ${LARGE_FRAME_TIMEOUT_MS}ms; ${diagnostics()}")
+        }
+        val frame = appFrames[appReceivedIndex]
+        appReceivedIndex += 1
+        assertEquals("$what frame version", G2cGattProtocol.VERSION, frame.version)
+        assertEquals("$what frame type", APP_FRAME_TYPE, frame.type)
+        val env = AppEnvelope.decode(frame.payload)
+        assertEquals("$what envelope must be a message", AppEnvelope.KIND_MESSAGE, env.kind)
+        assertEquals("$what message id", expectedId, env.messageId)
+        assertEquals("$what conversation id", APP_CONVERSATION_ID, env.conversationId)
+        // Persist exactly once, keyed on the stable id, BEFORE acknowledging.
+        val prior = persisted.putIfAbsent(env.messageId, env.body!!)
+        val duplicate = prior != null
+        if (duplicate) {
+            assertEquals("$what duplicate must carry identical content", env.body, prior)
+        }
+        val ack = AppEnvelope.encodeAck(env.messageId, env.conversationId)
+        sendWhenIdle("app-$what-ack", SEND_TIMEOUT_MS) { gattServer.sendFrame(APP_FRAME_TYPE, ack) }
+        marker(
+            "role=peripheral app=$what direction=in kind=message msg=${env.messageId} " +
+                "persisted=${!duplicate} dedup=$duplicate bytes=${frame.payload.size} authenticated=false",
+        )
     }
 
     // --- central -------------------------------------------------------------------------
@@ -275,9 +349,65 @@ class G2cTwoDeviceInstrumentedTest {
         // Closing before the outbound queue drains would truncate our own last frame.
         awaitTransportIdle("central") { gattLink.isTransportBusy }
 
+        // --- Increment 11: application message envelope + ACK over real BLE ---
+        runCentralApplicationRounds(gattLink)
+
         assertCleanTeardown(Role.CENTRAL, gattLink::close) {
             gattLink.sendFrame(FRAME_TYPE, byteArrayOf(1))
         }
+    }
+
+    /**
+     * The central is the application-message SENDER. For each round it submits one
+     * application envelope (frame type [APP_FRAME_TYPE]) and waits for the receiver's
+     * application-level acknowledgement. A received ack means only that the peer
+     * application processed the message per this protocol — it is UNAUTHENTICATED and
+     * proves nothing about the peer's identity. The duplicate round re-sends the same id
+     * and content, which the receiver must not store twice yet must still acknowledge.
+     */
+    private fun runCentralApplicationRounds(gattLink: G2cGattLink) {
+        val smallMsg = AppEnvelope.encodeMessage(APP_SMALL_ID, APP_CONVERSATION_ID, "hello peer")
+        sendWhenIdle("app-small", SEND_TIMEOUT_MS) { gattLink.sendFrame(APP_FRAME_TYPE, smallMsg) }
+        marker("role=central app=small direction=out kind=message bytes=${smallMsg.size} msg=$APP_SMALL_ID")
+        awaitAppAck(APP_SMALL_ID, "small")
+
+        sendWhenIdle("app-dup", SEND_TIMEOUT_MS) { gattLink.sendFrame(APP_FRAME_TYPE, smallMsg) }
+        marker("role=central app=duplicate direction=out kind=message msg=$APP_SMALL_ID")
+        awaitAppAck(APP_SMALL_ID, "duplicate")
+
+        val largeMsg = AppEnvelope.encodeMessage(APP_LARGE_ID, APP_CONVERSATION_ID, "a".repeat(APP_LARGE_BODY_BYTES))
+        assertTrue(
+            "the large application envelope must exceed one fragment at every supported MTU",
+            largeMsg.size > MAX_SINGLE_FRAGMENT_PAYLOAD,
+        )
+        assertTrue(
+            "the large application envelope must stay within the documented frame bound",
+            largeMsg.size <= AppEnvelope.MAX_BYTES,
+        )
+        sendWhenIdle("app-large", SEND_TIMEOUT_MS) { gattLink.sendFrame(APP_FRAME_TYPE, largeMsg) }
+        marker(
+            "role=central app=large direction=out kind=message bytes=${largeMsg.size} " +
+                "msg=$APP_LARGE_ID fragmented=true",
+        )
+        awaitAppAck(APP_LARGE_ID, "large")
+
+        awaitTransportIdle("central") { gattLink.isTransportBusy }
+    }
+
+    private fun awaitAppAck(messageId: String, what: String) {
+        val arrived = signal.await(FRAME_TIMEOUT_MS) { appFrames.size > appReceivedIndex }
+        if (!arrived) {
+            fail("no inbound application ack for $what within ${FRAME_TIMEOUT_MS}ms; ${diagnostics()}")
+        }
+        val frame = appFrames[appReceivedIndex]
+        appReceivedIndex += 1
+        assertEquals("$what ack frame version", G2cGattProtocol.VERSION, frame.version)
+        assertEquals("$what ack frame type", APP_FRAME_TYPE, frame.type)
+        val env = AppEnvelope.decode(frame.payload)
+        assertEquals("$what envelope must be an ack", AppEnvelope.KIND_ACK, env.kind)
+        assertEquals("$what ack message id", messageId, env.messageId)
+        assertEquals("$what ack conversation id", APP_CONVERSATION_ID, env.conversationId)
+        marker("role=central app=$what direction=in kind=ack msg=$messageId state=receivedRemotelyUnverified authenticated=false")
     }
 
     private fun discoverPeripheral(): BluetoothDevice {
@@ -350,7 +480,14 @@ class G2cTwoDeviceInstrumentedTest {
             lateFrames.incrementAndGet()
             return
         }
-        frames.add(ReceivedFrame(frame.version, frame.type, frame.payload.copyOf()))
+        val received = ReceivedFrame(frame.version, frame.type, frame.payload.copyOf())
+        if (frame.type == APP_FRAME_TYPE) {
+            // Application envelope: kept apart from the diagnostic frames so the
+            // existing `inbound=2` ping-pong accounting is never disturbed.
+            appFrames.add(received)
+        } else {
+            frames.add(received)
+        }
         signal.notifyChange()
     }
 
@@ -559,6 +696,15 @@ class G2cTwoDeviceInstrumentedTest {
         const val MAX_NEGOTIATED_MTU = 517
         const val ATT_HEADER_BYTES = 3
 
+        // Increment 11 application-envelope scenario identifiers.
+        const val APP_CONVERSATION_ID = "c1"
+        const val APP_SMALL_ID = "appsmall"
+        const val APP_LARGE_ID = "applarge"
+        // 506-byte envelope (6 fixed + 8 id + 2 conv + 490 body): exceeds the largest single
+        // fragment payload at every supported MTU, so the large app message must fragment.
+        const val APP_LARGE_BODY_BYTES = 490
+        const val MAX_SINGLE_FRAGMENT_PAYLOAD = 505
+
         const val SUBSCRIBE_TIMEOUT_MS = 90_000L
         const val READY_TIMEOUT_MS = 45_000L
         const val FRAME_TIMEOUT_MS = 30_000L
@@ -597,6 +743,114 @@ private fun largePayload(role: Role): ByteArray {
     val seed = if (role == Role.PERIPHERAL) 31 else 17
     val offset = if (role == Role.PERIPHERAL) 7 else 3
     return ByteArray(LARGE_PAYLOAD_BYTES) { index -> ((index * seed + offset) and 0xFF).toByte() }
+}
+
+/**
+ * Kotlin mirror of the Dart `G2dMessageEnvelopeCodec` byte layout, used ONLY by this test so the
+ * physical run carries the exact application envelope the production Dart transport bridge uses
+ * (frame type 40). It is deliberately a faithful copy — same field order, same big-endian lengths,
+ * same strict validation — so a passing round-trip here means both implementations agree on the
+ * wire. An envelope is an UNAUTHENTICATED, UNENCRYPTED application protocol signal; nothing in it
+ * identifies or authenticates a peer, and no field may be trusted.
+ *
+ * ```text
+ * byte 0        version (= 1)
+ * byte 1        kind    (= 1 message, 2 ack)
+ * byte 2        messageId length L (1..64)
+ * next L bytes  messageId (UTF-8, ^[a-z0-9]+$)
+ * byte          conversationId length M (1..64)
+ * next M bytes  conversationId (UTF-8, ^[a-z0-9]+$)
+ * [message only] 2 bytes body byte-length B (big-endian, >=1)
+ * [message only] B bytes UTF-8 body
+ * ```
+ */
+private object AppEnvelope {
+    const val VERSION = 1
+    const val KIND_MESSAGE = 1
+    const val KIND_ACK = 2
+    const val MAX_BYTES = 512
+    const val MAX_ID = 64
+    private val idPattern = Regex("^[a-z0-9]+$")
+
+    data class Decoded(val kind: Int, val messageId: String, val conversationId: String, val body: String?)
+
+    fun encodeMessage(messageId: String, conversationId: String, body: String): ByteArray {
+        val mi = validateId(messageId)
+        val ci = validateId(conversationId)
+        val mb = body.toByteArray(Charsets.UTF_8)
+        require(mb.isNotEmpty()) { "message body must not be empty" }
+        val out = java.io.ByteArrayOutputStream()
+        out.write(VERSION)
+        out.write(KIND_MESSAGE)
+        out.write(mi.size); out.write(mi)
+        out.write(ci.size); out.write(ci)
+        out.write((mb.size shr 8) and 0xFF)
+        out.write(mb.size and 0xFF)
+        out.write(mb)
+        return finish(out)
+    }
+
+    fun encodeAck(messageId: String, conversationId: String): ByteArray {
+        val mi = validateId(messageId)
+        val ci = validateId(conversationId)
+        val out = java.io.ByteArrayOutputStream()
+        out.write(VERSION)
+        out.write(KIND_ACK)
+        out.write(mi.size); out.write(mi)
+        out.write(ci.size); out.write(ci)
+        return finish(out)
+    }
+
+    fun decode(bytes: ByteArray): Decoded {
+        if (bytes.isEmpty() || bytes.size > MAX_BYTES) throw IllegalArgumentException("envelope size out of range")
+        var offset = 0
+        fun readByte(): Int {
+            if (offset >= bytes.size) throw IllegalArgumentException("envelope truncated")
+            return bytes[offset++].toInt() and 0xFF
+        }
+        val version = readByte()
+        if (version != VERSION) throw IllegalArgumentException("unsupported envelope version $version")
+        val kind = readByte()
+        if (kind != KIND_MESSAGE && kind != KIND_ACK) throw IllegalArgumentException("unknown envelope kind $kind")
+        val messageId = readId(::readByte, ::readByte)
+        val conversationId = readId(::readByte, ::readByte)
+        if (kind == KIND_ACK) {
+            if (offset != bytes.size) throw IllegalArgumentException("trailing bytes after ack")
+            return Decoded(kind, messageId, conversationId, null)
+        }
+        val hi = readByte()
+        val lo = readByte()
+        val bodyLength = (hi shl 8) or lo
+        if (bodyLength < 1 || offset + bodyLength > bytes.size) throw IllegalArgumentException("invalid body length")
+        val bodyBytes = bytes.copyOfRange(offset, offset + bodyLength)
+        offset += bodyLength
+        if (offset != bytes.size) throw IllegalArgumentException("trailing bytes after message")
+        val body = String(bodyBytes, Charsets.UTF_8)
+        if (body.isEmpty()) throw IllegalArgumentException("empty body")
+        return Decoded(kind, messageId, conversationId, body)
+    }
+
+    private fun readId(readLength: () -> Int, readBytes: () -> Int): String {
+        val length = readLength()
+        if (length < 1 || length > MAX_ID) throw IllegalArgumentException("id length out of range")
+        val raw = ByteArray(length) { readBytes().toByte() }
+        val value = String(raw, Charsets.UTF_8)
+        if (!idPattern.matches(value)) throw IllegalArgumentException("malformed id")
+        return value
+    }
+
+    private fun validateId(id: String): ByteArray {
+        if (id.isEmpty() || id.length > MAX_ID || !idPattern.matches(id)) {
+            throw IllegalArgumentException("an envelope id is a short lowercase identifier")
+        }
+        return id.toByteArray(Charsets.UTF_8)
+    }
+
+    private fun finish(out: java.io.ByteArrayOutputStream): ByteArray {
+        val bytes = out.toByteArray()
+        if (bytes.size > MAX_BYTES) throw IllegalArgumentException("encoded envelope exceeds the frame bound")
+        return bytes
+    }
 }
 
 /**

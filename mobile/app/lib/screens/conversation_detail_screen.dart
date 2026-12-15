@@ -6,6 +6,7 @@ import '../conversations/conversation.dart';
 import '../conversations/conversation_repository.dart';
 import '../messages/message.dart';
 import '../messages/message_repository.dart';
+import '../messaging/g2d_message_delivery.dart';
 // G2dMessageException is declared alongside the store contract; the composer
 // distinguishes an expected storage/validation failure from a programming error,
 // so the type has to be imported here rather than caught broadly.
@@ -17,16 +18,18 @@ import '../messages/message_store.dart';
 /// title, lists the messages saved on this device, and lets the user write one and
 /// save it locally.
 ///
-/// What it deliberately does not do: send anything, show a delivery or read state,
-/// name a peer, or suggest that the text is protected in transit. There is no
-/// transport, so the only true label for a saved message is "saved on this device",
-/// and that is the only label used.
+/// When a [delivery] service is supplied, it additionally offers a send action that
+/// persists the message first and then hands it to an unauthenticated, unencrypted
+/// application transport, and it labels each message with its honest delivery state.
+/// Without a [delivery] service (the current default wiring, and every existing test)
+/// the screen is local-only exactly as before: it never claims a transport state.
 class ConversationDetailScreen extends StatefulWidget {
   const ConversationDetailScreen({
     super.key,
     this.conversationId,
     this.conversationRepository,
     this.messageRepository,
+    this.delivery,
   });
 
   /// The stable id the conversation was opened with. A missing value is rendered
@@ -35,6 +38,9 @@ class ConversationDetailScreen extends StatefulWidget {
 
   final G2dConversationRepository? conversationRepository;
   final G2dMessageRepository? messageRepository;
+
+  /// Optional application transport delivery service. Null means local-only.
+  final G2dMessageDelivery? delivery;
 
   @override
   State<ConversationDetailScreen> createState() =>
@@ -52,13 +58,22 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
   @override
   void initState() {
     super.initState();
+    widget.delivery?.addListener(_onDeliveryChanged);
     unawaited(_load());
   }
 
   @override
   void dispose() {
+    widget.delivery?.removeListener(_onDeliveryChanged);
     _composer.dispose();
     super.dispose();
+  }
+
+  // A delivery state change (accepted / acknowledged / failed) reloads the list so the
+  // honest per-message label is current.
+  void _onDeliveryChanged() {
+    if (!mounted) return;
+    unawaited(_load());
   }
 
   Future<void> _load() async {
@@ -130,6 +145,31 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
     }
     ScaffoldMessenger.of(context)
         .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  /// Persists the composed message and hands it to the application transport. The message
+  /// is written to the encrypted store *before* any submission, so a failure here never
+  /// loses it; the tile then reflects its honest delivery state. The transport is
+  /// unauthenticated and unencrypted — this is not a secure or confirmed delivery.
+  Future<void> _sendMessage() async {
+    final G2dMessageDelivery? delivery = widget.delivery;
+    if (delivery == null || _busy) return;
+    setState(() => _busy = true);
+    String message;
+    try {
+      await delivery.send(_composer.text);
+      _composer.clear();
+      await _load();
+      message = 'Saved on this device and handed to the transport (unverified).';
+    } on G2dMessageException catch (error) {
+      message = error.message;
+    } catch (error) {
+      message = 'Message was not saved: $error';
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _deleteMessage(G2dMessage message) async {
@@ -252,20 +292,42 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
               maxLines: 4,
               maxLength: G2dMessage.maxBodyLength,
               textInputAction: TextInputAction.newline,
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: 'Message',
-                helperText: 'Stored on this device only. Nothing is sent.',
+                helperText: widget.delivery == null
+                    ? 'Stored on this device only. Nothing is sent.'
+                    : 'Saved locally first, then handed to an unverified transport.',
                 counterText: '',
               ),
             ),
           ),
           const SizedBox(width: 12),
-          FilledButton.icon(
-            key: const Key('message-save'),
-            onPressed: _busy ? null : () => unawaited(_saveMessage()),
-            icon: const Icon(Icons.save_outlined, size: 18),
-            label: const Text('Save locally'),
-          ),
+          if (widget.delivery == null)
+            FilledButton.icon(
+              key: const Key('message-save'),
+              onPressed: _busy ? null : () => unawaited(_saveMessage()),
+              icon: const Icon(Icons.save_outlined, size: 18),
+              label: const Text('Save locally'),
+            )
+          else
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                OutlinedButton.icon(
+                  key: const Key('message-save'),
+                  onPressed: _busy ? null : () => unawaited(_saveMessage()),
+                  icon: const Icon(Icons.save_outlined, size: 18),
+                  label: const Text('Save'),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  key: const Key('message-send'),
+                  onPressed: _busy ? null : () => unawaited(_sendMessage()),
+                  icon: const Icon(Icons.send_outlined, size: 18),
+                  label: const Text('Send'),
+                ),
+              ],
+            ),
         ],
       ),
     );
@@ -374,14 +436,6 @@ class _MessageTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final DateTime when =
-        DateTime.fromMillisecondsSinceEpoch(message.createdAtMillis);
-    final String clock = '${when.year.toString().padLeft(4, '0')}-'
-        '${when.month.toString().padLeft(2, '0')}-'
-        '${when.day.toString().padLeft(2, '0')} '
-        '${when.hour.toString().padLeft(2, '0')}:'
-        '${when.minute.toString().padLeft(2, '0')}';
-
     return Card(
       key: Key('message-${message.id}'),
       child: Padding(
@@ -402,17 +456,48 @@ class _MessageTile extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 2),
-            // Only states that are true: this says where the text is, and stops
-            // there. No "sent", "delivered" or "read" label exists.
+            // Only states that are true. A message with no transport attempt says only
+            // where the text is. A message handed to the transport reports its honest,
+            // explicitly-unverified delivery state and never a read receipt.
             Text(
-              message.localStatus == G2dMessageLocalStatus.storedLocally
-                  ? 'Saved on this device · $clock'
-                  : 'Not saved · $clock',
+              _deliveryLabel(message),
+              key: message.deliveryStatus == G2dDeliveryStatus.none
+                  ? null
+                  : Key('message-delivery-${message.id}'),
               style: Theme.of(context).textTheme.bodySmall,
             ),
           ],
         ),
       ),
     );
+  }
+
+  /// Maps a message's delivery lifecycle to a truthful label. None of these words claim
+  /// authentication, encryption, delivery, or a read receipt.
+  static String _deliveryLabel(G2dMessage message) {
+    final String clock = _clockLabel(message);
+    return switch (message.deliveryStatus) {
+      G2dDeliveryStatus.none => message.localStatus ==
+              G2dMessageLocalStatus.storedLocally
+          ? 'Saved on this device · $clock'
+          : 'Not saved · $clock',
+      G2dDeliveryStatus.pendingTransport =>
+        'Saved locally · queued for transport (not yet submitted) · $clock',
+      G2dDeliveryStatus.transportAccepted =>
+        'Saved locally · handed to transport · awaiting app acknowledgement (unverified) · $clock',
+      G2dDeliveryStatus.receivedRemotelyUnverified =>
+        'Saved locally · acknowledged by peer app (unverified — not authenticated) · $clock',
+      G2dDeliveryStatus.failed =>
+        'Saved locally · not delivered (kept on this device) · $clock',
+    };
+  }
+
+  static String _clockLabel(G2dMessage message) {
+    final DateTime when = DateTime.fromMillisecondsSinceEpoch(message.createdAtMillis);
+    return '${when.year.toString().padLeft(4, '0')}-'
+        '${when.month.toString().padLeft(2, '0')}-'
+        '${when.day.toString().padLeft(2, '0')} '
+        '${when.hour.toString().padLeft(2, '0')}:'
+        '${when.minute.toString().padLeft(2, '0')}';
   }
 }
