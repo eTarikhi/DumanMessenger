@@ -1013,6 +1013,70 @@ void main() {
     expect(find.byKey(const Key('message-send')), findsOneWidget);
   });
 
+  testWidgets('rapid repeated Save taps submit exactly one message',
+      (WidgetTester tester) async {
+    final store = _GatedMessageStore();
+    final repository = G2dMessageRepository(store: store);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repository,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    store.gate = Completer<void>();
+    await tester.enterText(find.byKey(const Key('message-field')), 'Hello');
+    await tester.tap(find.byKey(const Key('message-save')));
+    await tester.pump(); // first append now pending on the gated write
+    await tester.tap(find.byKey(const Key('message-save'))); // rapid second tap
+    await tester.pump();
+    store.gate!.complete();
+    await tester.pumpAndSettle();
+    final stored = await repository.listFor('a');
+    expect(stored.length, 1);
+    expect(stored.single.body, 'Hello');
+    expect(store.saveCount, 1);
+  });
+
+  testWidgets('text typed while a save is pending is not discarded',
+      (WidgetTester tester) async {
+    final store = _GatedMessageStore();
+    final repository = G2dMessageRepository(store: store);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repository,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    store.gate = Completer<void>();
+    await tester.enterText(find.byKey(const Key('message-field')), 'Hello');
+    await tester.tap(find.byKey(const Key('message-save')));
+    await tester.pump(); // append pending on the gated write
+    // The user keeps typing while the write is in flight.
+    await tester.enterText(find.byKey(const Key('message-field')), 'Hello World');
+    store.gate!.complete();
+    await tester.pumpAndSettle();
+    final stored = await repository.listFor('a');
+    expect(stored.single.body, 'Hello'); // only the submitted text was stored
+    final field = tester.widget<TextField>(find.byKey(const Key('message-field')));
+    expect(field.controller?.text, ' World'); // text typed during the write is preserved
+  });
+
   testWidgets(
       'inbox survives 2x text scale on a narrow viewport with unread + failed last message',
       (WidgetTester tester) async {
@@ -1395,6 +1459,32 @@ class _ThrowingMessageStore implements G2dMessageStore {
 
   @override
   Future<void> save(List<G2dMessage> messages) async {}
+}
+
+/// A message store whose [save] can be held pending via [gate], so tests can exercise
+/// composer behaviour while an asynchronous write is still in flight.
+class _GatedMessageStore implements G2dMessageStore {
+  List<G2dMessage> _messages = <G2dMessage>[];
+  int saveCount = 0;
+  Completer<void>? gate;
+
+  @override
+  String get storeKind => 'gated';
+
+  @override
+  bool get isPersistent => false;
+
+  @override
+  Future<List<G2dMessage>> load() async => List<G2dMessage>.unmodifiable(_messages);
+
+  @override
+  Future<void> save(List<G2dMessage> messages) async {
+    saveCount++;
+    if (gate != null) {
+      await gate!.future;
+    }
+    _messages = <G2dMessage>[...messages];
+  }
 }
 
 class _FakeTransport implements G2dMessageTransport {

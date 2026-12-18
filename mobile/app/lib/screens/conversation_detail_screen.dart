@@ -203,6 +203,24 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
     }
   }
 
+  /// Clears only the text that was actually submitted, so a message typed while an
+  /// asynchronous save/send was still in flight is never silently discarded. If the field is
+  /// unchanged it is emptied; if the user appended to it, only the submitted prefix is
+  /// removed; if the user replaced it entirely, the current text is left untouched.
+  void _clearSubmittedComposerText(String submitted) {
+    final String current = _composer.text;
+    if (current == submitted) {
+      _composer.clear();
+    } else if (current.startsWith(submitted)) {
+      final String rest = current.substring(submitted.length);
+      _composer.value = TextEditingValue(
+        text: rest,
+        selection: TextSelection.collapsed(offset: rest.length),
+      );
+    }
+    // Otherwise the user replaced the text during the pending write: keep it, never discard.
+  }
+
   Future<void> _saveMessage() async {
     final G2dConversation? conversation = _conversation;
     final G2dMessageRepository? messages = widget.messageRepository;
@@ -210,13 +228,16 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
       return;
     }
     setState(() => _busy = true);
+    // Snapshot the text being submitted so that anything the user types while the write is
+    // in flight is not lost when the composer is cleared (see [_clearSubmittedComposerText]).
+    final String submitted = _composer.text;
     String message;
     try {
       final G2dMessage saved = await messages.append(
         conversationId: conversation.id,
-        body: _composer.text,
+        body: submitted,
       );
-      _composer.clear();
+      _clearSubmittedComposerText(submitted);
       _followRequested = true;
       await _load();
       message = saved.localStatus == G2dMessageLocalStatus.storedLocally
@@ -246,10 +267,11 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
     final G2dMessageDelivery? delivery = widget.delivery;
     if (delivery == null || _busy) return;
     setState(() => _busy = true);
+    final String submitted = _composer.text;
     String message;
     try {
-      await delivery.send(_composer.text);
-      _composer.clear();
+      await delivery.send(submitted);
+      _clearSubmittedComposerText(submitted);
       _followRequested = true;
       await _load();
       message = 'Saved on this device and handed to the transport (unverified).';
