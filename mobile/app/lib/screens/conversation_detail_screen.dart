@@ -364,19 +364,33 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
         title: Text(conversation?.title ?? 'Conversation'),
       ),
       body: SafeArea(
-        child: Column(
-          children: <Widget>[
-            Flexible(
-              // At large text scales the transport warning can grow taller than the space
-              // left beside the composer; let it scroll within its share instead of forcing
-              // the whole body Column to overflow. At normal sizes it is unchanged.
-              child: SingleChildScrollView(
-                child: _LocalOnlyBanner(hasTransport: widget.delivery != null),
+        // Give the composer a hard ceiling of the available body height so that, when the
+        // keyboard is open on a short viewport at large text scales, it cannot push the whole
+        // Column past its bounds. The message list (Expanded) collapses to zero first; if the
+        // composer still does not fit it scrolls within its ceiling, so the input and the
+        // Save/Send controls stay reachable instead of overflowing. At normal sizes the
+        // composer is shorter than the ceiling and renders exactly as before.
+        child: LayoutBuilder(
+          builder: (BuildContext context, BoxConstraints constraints) => Column(
+            children: <Widget>[
+              Flexible(
+                // At large text scales the transport warning can grow taller than the space
+                // left beside the composer; let it scroll within its share instead of forcing
+                // the whole body Column to overflow. At normal sizes it is unchanged.
+                child: SingleChildScrollView(
+                  child: _LocalOnlyBanner(hasTransport: widget.delivery != null),
+                ),
               ),
-            ),
-            Expanded(child: _buildBody(context)),
-            if (conversation != null) _buildComposer(context),
-          ],
+              Expanded(child: _buildBody(context)),
+              if (conversation != null)
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: constraints.maxHeight),
+                  child: SingleChildScrollView(
+                    child: _buildComposer(context),
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );

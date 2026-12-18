@@ -949,6 +949,71 @@ void main() {
   });
 
   testWidgets(
+      'detail layout survives 3x text scale with the keyboard open on a short viewport',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 480);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a',
+          'outgoing body that is quite long so it must wrap and stay readable at very large scale',
+          1000,
+          delivery: G2dDeliveryStatus.failed),
+      message('in1', 'a', 'دریافتی متن incoming rtl', 2000,
+          incoming: true, delivery: G2dDeliveryStatus.receivedRemotelyUnverified),
+    ]);
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: _ControlledTransport(
+          ready: true, result: G2dSendResult.accepted),
+      conversationId: 'a',
+    );
+    addTearDown(delivery.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (BuildContext context, Widget? child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: TextScaler.linear(3.0)),
+          child: child!,
+        ),
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[
+                conversation(
+                    'a', 'A very long conversation title that must fit the app bar'),
+              ],
+            ),
+          ),
+          messageRepository: repository,
+          delivery: delivery,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    // Scroll the message tiles fully into view so layout is actually exercised, not skipped.
+    for (var i = 0;
+        i < 4 && find.byKey(const Key('message-m1')).evaluate().isEmpty;
+        i++) {
+      await tester.drag(find.byType(ListView), const Offset(0, -120));
+      await tester.pumpAndSettle();
+    }
+    expect(tester.takeException(), isNull);
+    // Open the keyboard on the short viewport: the composer must stay usable and the body
+    // Column must not overflow (previously a 48px vertical RenderFlex overflow pushed the
+    // Save/Send controls off-screen).
+    tester.view.viewInsets = FakeViewPadding(bottom: 260);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    // The composer input and both action controls remain present and reachable.
+    expect(find.byKey(const Key('message-field')), findsOneWidget);
+    expect(find.byKey(const Key('message-save')), findsOneWidget);
+    expect(find.byKey(const Key('message-send')), findsOneWidget);
+  });
+
+  testWidgets(
       'inbox survives 2x text scale on a narrow viewport with unread + failed last message',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(360, 640);
