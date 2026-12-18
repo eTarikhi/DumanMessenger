@@ -488,6 +488,17 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
                 key: Key('peer-fingerprint-$index'),
                 style: mono,
               ),
+              const SizedBox(height: 8),
+              Text(
+                'Exchange key (short form)',
+                style: Theme.of(context).textTheme.labelLarge,
+              ),
+              const SizedBox(height: 6),
+              Text(
+                formatPeerFingerprintForDisplay(entry.record.exchangeFingerprint),
+                key: Key('peer-exchange-$index'),
+                style: mono,
+              ),
               const SizedBox(height: 10),
               Text(
                 _stateText(entry),
@@ -533,6 +544,18 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
                   style: mono,
                 ),
                 const SizedBox(height: 4),
+                Text(
+                  'Exchange key fingerprint',
+                  key: Key('peer-full-exchange-label-$index'),
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                SelectableText(
+                  G2dIdentityRecord.formatFingerprintForDisplay(
+                      entry.record.exchangeFingerprint),
+                  key: Key('peer-full-exchange-$index'),
+                  style: mono,
+                ),
+                const SizedBox(height: 4),
               ],
               Wrap(
                 spacing: 8,
@@ -559,6 +582,13 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
                         unawaited(_copyFingerprint(entry.identityFingerprint)),
                     icon: const Icon(Icons.copy_all_outlined, size: 18),
                     label: const Text('Copy fingerprint'),
+                  ),
+                  TextButton.icon(
+                    key: Key('peer-copy-exchange-$index'),
+                    onPressed: () => unawaited(
+                        _copyFingerprint(entry.record.exchangeFingerprint)),
+                    icon: const Icon(Icons.copy_all_outlined, size: 18),
+                    label: const Text('Copy exchange key'),
                   ),
                 ],
               ),

@@ -526,6 +526,65 @@ void main() {
     expect(after.binding.toBytes(), peer.binding.toBytes());
     expect(after.isTrusted, isFalse);
   });
+
+  testWidgets('the card surfaces the exchange key fingerprint', (tester) async {
+    final G2dPeerBindingRepository repository = await pumpScreen(tester);
+    final _Peer peer = await _makePeer(59);
+    await importText(tester, peer.binding.toBase64Url());
+    final G2dPeerEntry entry = (await repository.list()).single;
+
+    // Short form is always visible, next to the identity fingerprint.
+    expect(
+      textOf(tester, const Key('peer-exchange-0')),
+      formatPeerFingerprintForDisplay(entry.record.exchangeFingerprint),
+    );
+    // The full exchange fingerprint is hidden until revealed, like the identity one.
+    expect(find.byKey(const Key('peer-full-exchange-0')), findsNothing);
+    await tapKey(tester, const Key('peer-reveal-0'));
+    expect(
+      tester
+          .widget<SelectableText>(find.byKey(const Key('peer-full-exchange-0')))
+          .data,
+      G2dIdentityRecord.formatFingerprintForDisplay(entry.record.exchangeFingerprint),
+    );
+    // The card shows only public fingerprints/state — never the raw binding text.
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('peer-card-0')),
+        matching: find.text(peer.binding.toBase64Url()),
+      ),
+      findsNothing,
+    );
+  });
+
+  testWidgets('copy exchange key puts exactly the exchange fingerprint on the clipboard',
+      (tester) async {
+    final G2dPeerBindingRepository repository = await pumpScreen(tester);
+    final _Peer peer = await _makePeer(61);
+    await importText(tester, peer.binding.toBase64Url());
+
+    String? copied;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (MethodCall call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map<Object?, Object?>)['text'] as String?;
+        }
+        return null;
+      },
+    );
+    addTearDown(() => tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, null));
+
+    final String exchange =
+        (await repository.list()).single.record.exchangeFingerprint;
+    await tapKey(tester, const Key('peer-copy-exchange-0'));
+
+    expect(copied, exchange);
+    expect(find.text('Public fingerprint copied.'), findsOneWidget);
+    expect(find.byKey(const Key('peer-full-exchange-0')), findsNothing,
+        reason: 'copying does not reveal it on screen');
+  });
 }
 
 class _FailingPeerStore implements G2dPeerBindingStore {
