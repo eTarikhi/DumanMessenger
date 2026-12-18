@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../identity/binding_trust.dart';
 import '../identity/identity_models.dart';
+import '../identity/key_binding.dart';
 import '../identity/peer_binding_repository.dart';
 import '../identity/peer_binding_store.dart';
 import '../widgets/app_page_body.dart';
@@ -58,6 +59,19 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
   /// list reload does not silently reveal anything that was hidden before.
   final Set<String> _revealed = <String>{};
 
+  /// Exchange-key fingerprints of the *observed* (newly announced, not yet accepted) binding,
+  /// for peers in an identity-changed state, keyed by identity fingerprint. Derived from the
+  /// transient observed binding so the card can show it distinctly from the recorded key. It
+  /// is never labelled accepted/verified/trusted/active, and is simply absent when there is no
+  /// observed binding or the fingerprint cannot be derived.
+  Map<String, String> _observedExchange = const <String, String>{};
+
+  /// Exchange-key fingerprints of each peer's PINNED binding, keyed by identity fingerprint.
+  /// Derived from [G2dPeerEntry.binding] (not the record, whose stored exchange fingerprint
+  /// tracks the observed key during an identity change) so the "recorded" value always names
+  /// the key this device actually pins.
+  Map<String, String> _pinnedExchange = const <String, String>{};
+
   @override
   void initState() {
     super.initState();
@@ -75,11 +89,35 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
   Future<void> _load() async {
     try {
       final List<G2dPeerEntry> loaded = await _repository.list();
+      // Derive the pinned binding's exchange fingerprint for every peer, and the observed
+      // binding's for identity-changed peers, so the card can name recorded vs observed keys
+      // distinctly. A fingerprint we cannot derive is left absent (never guessed).
+      final Map<String, String> pinned = <String, String>{};
+      final Map<String, String> observed = <String, String>{};
+      for (final G2dPeerEntry entry in loaded) {
+        try {
+          pinned[entry.identityFingerprint] =
+              await entry.binding.exchangeKeyFingerprint();
+        } catch (_) {
+          // Skip — the exchange section will fall back to the record value for this peer.
+        }
+        final G2dKeyBinding? observedBinding = entry.observedBinding;
+        if (observedBinding != null) {
+          try {
+            observed[entry.identityFingerprint] =
+                await observedBinding.exchangeKeyFingerprint();
+          } catch (_) {
+            // Skip — the observed section will simply not render for this peer.
+          }
+        }
+      }
       if (!mounted) {
         return;
       }
       setState(() {
         _peers = loaded;
+        _pinnedExchange = pinned;
+        _observedExchange = observed;
         _loadError = null;
       });
     } on G2dPeerStorageException catch (error) {
@@ -469,6 +507,13 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
           letterSpacing: 0.4,
         );
 
+    // The recorded value is the PINNED binding's exchange key (never the record's, which
+    // tracks the observed key mid-change); the observed value exists only during an identity
+    // change. Both fall back safely when a fingerprint could not be derived.
+    final String recordedExchange = _pinnedExchange[entry.identityFingerprint] ??
+        entry.record.exchangeFingerprint;
+    final String? observedExchange = _observedExchange[entry.identityFingerprint];
+
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: Card(
@@ -490,15 +535,31 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
               ),
               const SizedBox(height: 8),
               Text(
-                'Exchange key (short form)',
+                entry.observedBinding != null
+                    ? 'Recorded exchange key (short form)'
+                    : 'Exchange key (short form)',
                 style: Theme.of(context).textTheme.labelLarge,
               ),
               const SizedBox(height: 6),
               Text(
-                formatPeerFingerprintForDisplay(entry.record.exchangeFingerprint),
+                formatPeerFingerprintForDisplay(recordedExchange),
                 key: Key('peer-exchange-$index'),
                 style: mono,
               ),
+              if (entry.observedBinding != null &&
+                  observedExchange != null) ...<Widget>[
+                const SizedBox(height: 8),
+                Text(
+                  'Observed exchange key (not accepted)',
+                  style: Theme.of(context).textTheme.labelLarge,
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  formatPeerFingerprintForDisplay(observedExchange),
+                  key: Key('peer-observed-exchange-$index'),
+                  style: mono,
+                ),
+              ],
               const SizedBox(height: 10),
               Text(
                 _stateText(entry),
@@ -545,16 +606,31 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'Exchange key fingerprint',
+                  entry.observedBinding != null
+                      ? 'Recorded exchange key fingerprint'
+                      : 'Exchange key fingerprint',
                   key: Key('peer-full-exchange-label-$index'),
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
                 SelectableText(
-                  G2dIdentityRecord.formatFingerprintForDisplay(
-                      entry.record.exchangeFingerprint),
+                  G2dIdentityRecord.formatFingerprintForDisplay(recordedExchange),
                   key: Key('peer-full-exchange-$index'),
                   style: mono,
                 ),
+                if (entry.observedBinding != null &&
+                    observedExchange != null) ...<Widget>[
+                  const SizedBox(height: 4),
+                  Text(
+                    'Observed exchange key fingerprint (not accepted)',
+                    key: Key('peer-full-observed-exchange-label-$index'),
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  SelectableText(
+                    G2dIdentityRecord.formatFingerprintForDisplay(observedExchange),
+                    key: Key('peer-full-observed-exchange-$index'),
+                    style: mono,
+                  ),
+                ],
                 const SizedBox(height: 4),
               ],
               Wrap(
@@ -585,11 +661,19 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
                   ),
                   TextButton.icon(
                     key: Key('peer-copy-exchange-$index'),
-                    onPressed: () => unawaited(
-                        _copyFingerprint(entry.record.exchangeFingerprint)),
+                    onPressed: () =>
+                        unawaited(_copyFingerprint(recordedExchange)),
                     icon: const Icon(Icons.copy_all_outlined, size: 18),
                     label: const Text('Copy exchange key'),
                   ),
+                  if (entry.observedBinding != null && observedExchange != null)
+                    TextButton.icon(
+                      key: Key('peer-copy-observed-exchange-$index'),
+                      onPressed: () =>
+                          unawaited(_copyFingerprint(observedExchange)),
+                      icon: const Icon(Icons.copy_all_outlined, size: 18),
+                      label: const Text('Copy observed key'),
+                    ),
                 ],
               ),
               const SizedBox(height: 8),

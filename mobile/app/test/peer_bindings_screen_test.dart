@@ -585,6 +585,92 @@ void main() {
     expect(find.byKey(const Key('peer-full-exchange-0')), findsNothing,
         reason: 'copying does not reveal it on screen');
   });
+
+  // --- identity-change fingerprint comparison (STEP 11) ----------------------
+
+  testWidgets('a peer without an identity change shows no observed exchange section',
+      (tester) async {
+    await pumpScreen(tester);
+    final _Peer peer = await _makePeer(67);
+    await importText(tester, peer.binding.toBase64Url());
+
+    expect(find.byKey(const Key('peer-observed-exchange-0')), findsNothing);
+    expect(find.byKey(const Key('peer-copy-observed-exchange-0')), findsNothing);
+    expect(find.textContaining('Observed exchange key'), findsNothing);
+  });
+
+  testWidgets('an identity-changed peer shows recorded and observed keys as distinct',
+      (tester) async {
+    final repository = await pumpScreen(tester);
+    final _Peer first = await _makePeer(71);
+    final _Peer rotated = await _makePeer(71,
+        exchangeBase: 83, generation: 2, previous: first.binding);
+    await importText(tester, first.binding.toBase64Url());
+    await importText(tester, rotated.binding.toBase64Url());
+
+    final G2dPeerEntry entry = (await repository.list()).single;
+    expect(entry.state, G2dIdentityVerificationState.identityChanged);
+    final String recorded = await first.binding.exchangeKeyFingerprint();
+    final String observed = await rotated.binding.exchangeKeyFingerprint();
+    expect(recorded, isNot(observed));
+
+    // Recorded names the PIN (first), not the observed key the record now carries.
+    expect(textOf(tester, const Key('peer-exchange-0')),
+        formatPeerFingerprintForDisplay(recorded));
+    expect(textOf(tester, const Key('peer-observed-exchange-0')),
+        formatPeerFingerprintForDisplay(observed));
+    expect(find.textContaining('Observed exchange key (not accepted)'), findsOneWidget);
+
+    // Reveal exposes the correct full value for each field.
+    await tapKey(tester, const Key('peer-reveal-0'));
+    expect(
+      tester.widget<SelectableText>(find.byKey(const Key('peer-full-exchange-0'))).data,
+      G2dIdentityRecord.formatFingerprintForDisplay(recorded),
+    );
+    expect(
+      tester
+          .widget<SelectableText>(
+              find.byKey(const Key('peer-full-observed-exchange-0')))
+          .data,
+      G2dIdentityRecord.formatFingerprintForDisplay(observed),
+    );
+
+    // No raw binding text in the card.
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('peer-card-0')),
+        matching: find.text(rotated.binding.toBase64Url()),
+      ),
+      findsNothing,
+    );
+  });
+
+  testWidgets('copying the observed key copies exactly the observed fingerprint',
+      (tester) async {
+    await pumpScreen(tester);
+    final _Peer first = await _makePeer(73);
+    final _Peer rotated = await _makePeer(73,
+        exchangeBase: 89, generation: 2, previous: first.binding);
+    await importText(tester, first.binding.toBase64Url());
+    await importText(tester, rotated.binding.toBase64Url());
+
+    String? copied;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (MethodCall call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map<Object?, Object?>)['text'] as String?;
+        }
+        return null;
+      },
+    );
+    addTearDown(() => tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, null));
+
+    final String observed = await rotated.binding.exchangeKeyFingerprint();
+    await tapKey(tester, const Key('peer-copy-observed-exchange-0'));
+    expect(copied, observed);
+  });
 }
 
 class _FailingPeerStore implements G2dPeerBindingStore {
