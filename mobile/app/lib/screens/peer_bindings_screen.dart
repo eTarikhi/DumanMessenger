@@ -531,6 +531,8 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
               Text(
                 formatPeerFingerprintForDisplay(entry.identityFingerprint),
                 key: Key('peer-fingerprint-$index'),
+                semanticsLabel:
+                    'Peer identity fingerprint: ${formatPeerFingerprintForDisplay(entry.identityFingerprint)}',
                 style: mono,
               ),
               const SizedBox(height: 8),
@@ -544,6 +546,9 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
               Text(
                 formatPeerFingerprintForDisplay(recordedExchange),
                 key: Key('peer-exchange-$index'),
+                semanticsLabel:
+                    '${entry.observedBinding != null ? 'Recorded exchange key' : 'Exchange key'}: '
+                    '${formatPeerFingerprintForDisplay(recordedExchange)}',
                 style: mono,
               ),
               if (entry.observedBinding != null &&
@@ -557,6 +562,8 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
                 Text(
                   formatPeerFingerprintForDisplay(observedExchange),
                   key: Key('peer-observed-exchange-$index'),
+                  semanticsLabel:
+                      'Observed exchange key, not accepted: ${formatPeerFingerprintForDisplay(observedExchange)}',
                   style: mono,
                 ),
               ],
@@ -602,6 +609,8 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
                   G2dIdentityRecord.formatFingerprintForDisplay(
                       entry.identityFingerprint),
                   key: Key('peer-full-fingerprint-$index'),
+                  semanticsLabel:
+                      'Full peer identity fingerprint: ${G2dIdentityRecord.formatFingerprintForDisplay(entry.identityFingerprint)}',
                   style: mono,
                 ),
                 const SizedBox(height: 4),
@@ -615,6 +624,8 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
                 SelectableText(
                   G2dIdentityRecord.formatFingerprintForDisplay(recordedExchange),
                   key: Key('peer-full-exchange-$index'),
+                  semanticsLabel:
+                      'Recorded exchange key fingerprint: ${G2dIdentityRecord.formatFingerprintForDisplay(recordedExchange)}',
                   style: mono,
                 ),
                 if (entry.observedBinding != null &&
@@ -628,6 +639,8 @@ class _PeerBindingsScreenState extends State<PeerBindingsScreen> {
                   SelectableText(
                     G2dIdentityRecord.formatFingerprintForDisplay(observedExchange),
                     key: Key('peer-full-observed-exchange-$index'),
+                    semanticsLabel:
+                        'Observed exchange key, not accepted: ${G2dIdentityRecord.formatFingerprintForDisplay(observedExchange)}',
                     style: mono,
                   ),
                 ],

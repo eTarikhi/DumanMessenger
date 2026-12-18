@@ -671,6 +671,50 @@ void main() {
     await tapKey(tester, const Key('peer-copy-observed-exchange-0'));
     expect(copied, observed);
   });
+
+  // --- accessibility semantics (STEP 13) -------------------------------------
+
+  testWidgets('identity fingerprint value carries a descriptive semantics label',
+      (tester) async {
+    final G2dPeerBindingRepository repository = await pumpScreen(tester);
+    final _Peer peer = await _makePeer(93);
+    await importText(tester, peer.binding.toBase64Url());
+    final String fp = (await repository.list()).single.identityFingerprint;
+    final Text value =
+        tester.widget<Text>(find.byKey(const Key('peer-fingerprint-0')));
+    expect(
+      value.semanticsLabel,
+      'Peer identity fingerprint: ${formatPeerFingerprintForDisplay(fp)}',
+    );
+  });
+
+  testWidgets('recorded and observed exchange values have distinct semantics; observed is '
+      'announced not accepted; concealed full values are absent', (tester) async {
+    await pumpScreen(tester);
+    final _Peer first = await _makePeer(91);
+    final _Peer rotated = await _makePeer(91,
+        exchangeBase: 97, generation: 2, previous: first.binding);
+    await importText(tester, first.binding.toBase64Url());
+    await importText(tester, rotated.binding.toBase64Url());
+
+    final String recorded = await first.binding.exchangeKeyFingerprint();
+    final String observed = await rotated.binding.exchangeKeyFingerprint();
+
+    final Text recordedValue =
+        tester.widget<Text>(find.byKey(const Key('peer-exchange-0')));
+    final Text observedValue =
+        tester.widget<Text>(find.byKey(const Key('peer-observed-exchange-0')));
+
+    // Distinct values, each labelled with its role.
+    expect(recordedValue.data, formatPeerFingerprintForDisplay(recorded));
+    expect(observedValue.data, formatPeerFingerprintForDisplay(observed));
+    expect(recordedValue.semanticsLabel, contains('Recorded exchange key'));
+    expect(recordedValue.semanticsLabel, isNot(contains('not accepted')));
+    expect(observedValue.semanticsLabel, contains('not accepted'));
+
+    // While concealed, the full observed value is not in the tree at all.
+    expect(find.byKey(const Key('peer-full-observed-exchange-0')), findsNothing);
+  });
 }
 
 class _FailingPeerStore implements G2dPeerBindingStore {
