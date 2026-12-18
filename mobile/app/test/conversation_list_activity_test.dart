@@ -905,6 +905,49 @@ void main() {
     );
   });
 
+  // --- layout resilience under accessibility settings (STEP 14) --------------
+
+  testWidgets('detail layout survives 2x text scale on a narrow phone viewport',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a',
+          'a fairly long outgoing message body that should wrap and stay readable at large scale',
+          1000),
+      message('in1', 'a', 'received text سلام', 2000, incoming: true),
+    ]);
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: _ControlledTransport(
+          ready: true, result: G2dSendResult.unavailable),
+      conversationId: 'a',
+    );
+    addTearDown(delivery.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (BuildContext context, Widget? child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: TextScaler.linear(2.0)),
+          child: child!,
+        ),
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repository,
+          delivery: delivery,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
   // --- detail screen honesty --------------------------------------------------
 
   testWidgets('detail screen with a transport wired does not claim "never sent"',

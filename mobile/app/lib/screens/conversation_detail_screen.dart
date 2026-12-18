@@ -366,7 +366,14 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
       body: SafeArea(
         child: Column(
           children: <Widget>[
-            _LocalOnlyBanner(hasTransport: widget.delivery != null),
+            Flexible(
+              // At large text scales the transport warning can grow taller than the space
+              // left beside the composer; let it scroll within its share instead of forcing
+              // the whole body Column to overflow. At normal sizes it is unchanged.
+              child: SingleChildScrollView(
+                child: _LocalOnlyBanner(hasTransport: widget.delivery != null),
+              ),
+            ),
             Expanded(child: _buildBody(context)),
             if (conversation != null) _buildComposer(context),
           ],
@@ -468,32 +475,49 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
             ),
           ),
           const SizedBox(width: 12),
-          if (widget.delivery == null)
-            FilledButton.icon(
-              key: const Key('message-save'),
-              onPressed: _busy ? null : () => unawaited(_saveMessage()),
-              icon: const Icon(Icons.save_outlined, size: 18),
-              label: const Text('Save locally'),
-            )
-          else
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                OutlinedButton.icon(
-                  key: const Key('message-save'),
-                  onPressed: _busy ? null : () => unawaited(_saveMessage()),
-                  icon: const Icon(Icons.save_outlined, size: 18),
-                  label: const Text('Save'),
-                ),
-                const SizedBox(width: 8),
-                FilledButton.icon(
-                  key: const Key('message-send'),
-                  onPressed: _busy ? null : () => unawaited(_sendMessage()),
-                  icon: const Icon(Icons.send_outlined, size: 18),
-                  label: const Text('Send'),
-                ),
-              ],
-            ),
+          // Flexible so the action cluster yields to the field's minimum width at large text
+          // scales / narrow viewports instead of overflowing; buttons ellipsize but stay tappable.
+          Flexible(
+            child: widget.delivery == null
+                ? Align(
+                    alignment: Alignment.centerRight,
+                    child: FilledButton.icon(
+                      key: const Key('message-save'),
+                      onPressed: _busy ? null : () => unawaited(_saveMessage()),
+                      icon: const Icon(Icons.save_outlined, size: 18),
+                      label: const Text('Save locally',
+                          overflow: TextOverflow.ellipsis),
+                    ),
+                  )
+                : Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Flexible(
+                        child: OutlinedButton.icon(
+                          key: const Key('message-save'),
+                          onPressed: _busy
+                              ? null
+                              : () => unawaited(_saveMessage()),
+                          icon: const Icon(Icons.save_outlined, size: 18),
+                          label: const Text('Save',
+                              overflow: TextOverflow.ellipsis),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: FilledButton.icon(
+                          key: const Key('message-send'),
+                          onPressed: _busy
+                              ? null
+                              : () => unawaited(_sendMessage()),
+                          icon: const Icon(Icons.send_outlined, size: 18),
+                          label: const Text('Send',
+                              overflow: TextOverflow.ellipsis),
+                        ),
+                      ),
+                    ],
+                  ),
+          ),
         ],
       ),
     );
