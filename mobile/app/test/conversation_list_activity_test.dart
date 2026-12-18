@@ -488,6 +488,108 @@ void main() {
 
   // --- detail screen honesty --------------------------------------------------
 
+  test('deleting a message recounts unread and refreshes the preview', () async {
+    final r = repo(<G2dMessage>[
+      message('in1', 'a', 'first', 2000, incoming: true),
+      message('in2', 'a', 'second', 3000, incoming: true),
+    ]);
+    var act = await r.activityFor(<String>['a'], lastReadMillis: {'a': 1000});
+    expect(act['a']!.unread, 2);
+    expect(act['a']!.last!.id, 'in2');
+
+    await r.delete('in2');
+    act = await r.activityFor(<String>['a'], lastReadMillis: {'a': 1000});
+    expect(act['a']!.count, 1);
+    expect(act['a']!.unread, 1);
+    expect(act['a']!.last!.id, 'in1'); // preview uses the remaining message
+  });
+
+  test('cancel drops a pending send so a later ack does not recreate a deleted message',
+      () async {
+    final repository = repo(<G2dMessage>[]);
+    final transport = _StreamTransport(); // ready; send -> accepted
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: transport,
+      conversationId: 'a',
+      ackTimeout: const Duration(seconds: 20),
+      retryDelay: Duration.zero,
+    );
+    delivery.start();
+    addTearDown(() async {
+      await transport.close();
+      delivery.dispose();
+    });
+
+    final G2dMessage stored = await delivery.send('hello');
+    expect(
+      (await repository.listFor('a')).single.deliveryStatus,
+      G2dDeliveryStatus.transportAccepted,
+    );
+    final int sendsBefore = transport.sendCalls;
+
+    // User deletes it locally; the in-flight send is dropped.
+    await repository.delete(stored.id);
+    delivery.cancel(stored.id);
+
+    // A late ack for the deleted, cancelled message arrives.
+    transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeAck(
+        messageId: stored.id,
+        conversationId: 'a',
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    await Future<void>.delayed(Duration.zero);
+
+    expect(await repository.listFor('a'), isEmpty); // never recreated
+    expect(transport.sendCalls, sendsBefore); // never resubmitted
+  });
+
+  testWidgets('deleting the newest message keeps the remaining order',
+      (WidgetTester tester) async {
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'older', 1000),
+      message('m2', 'a', 'newest', 2000),
+    ]);
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: _ControlledTransport(
+          ready: true, result: G2dSendResult.unavailable),
+      conversationId: 'a',
+    );
+    addTearDown(delivery.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repository,
+          delivery: delivery,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('older'), findsOneWidget);
+    expect(find.text('newest'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('message-delete-m2')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('message-delete-confirm')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('newest'), findsNothing);
+    expect(find.text('older'), findsOneWidget);
+    final remaining = await repository.listFor('a');
+    expect(remaining, hasLength(1));
+    expect(remaining.single.id, 'm1');
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('detail screen with a transport wired does not claim "never sent"',
       (WidgetTester tester) async {
     final delivery = G2dMessageDelivery(
@@ -836,6 +938,8 @@ class _StreamTransport implements G2dMessageTransport {
   final StreamController<Uint8List> _inbound =
       StreamController<Uint8List>.broadcast();
 
+  int sendCalls = 0;
+
   void emitInbound(Uint8List envelope) => _inbound.add(envelope);
 
   Future<void> close() => _inbound.close();
@@ -844,8 +948,10 @@ class _StreamTransport implements G2dMessageTransport {
   bool get isReady => true;
 
   @override
-  Future<G2dSendResult> send(Uint8List envelope) async =>
-      G2dSendResult.accepted;
+  Future<G2dSendResult> send(Uint8List envelope) async {
+    sendCalls += 1;
+    return G2dSendResult.accepted;
+  }
 
   @override
   Stream<Uint8List> get inboundEnvelopes => _inbound.stream;

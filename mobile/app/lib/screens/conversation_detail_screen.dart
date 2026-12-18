@@ -291,10 +291,10 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
     final bool? confirmed = await showDialog<bool>(
       context: context,
       builder: (BuildContext dialogContext) => AlertDialog(
-        title: const Text('Delete message?'),
+        title: const Text('Delete for me?'),
         content: const Text(
-          'The stored copy on this device is removed. Nothing was sent, so there '
-          'is no other copy to recall.',
+          'Removes this message from this device only. It is not deleted from any '
+          'peer, and this cannot be undone here.',
         ),
         actions: <Widget>[
           TextButton(
@@ -305,7 +305,7 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
           FilledButton(
             key: const Key('message-delete-confirm'),
             onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('Delete'),
+            child: const Text('Delete for me'),
           ),
         ],
       ),
@@ -319,9 +319,12 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
     }
     String outcome;
     try {
+      // Drop any in-flight outbound tracking first, so a background retry can never
+      // resubmit a message the user just deleted, and a later ACK cannot act on it.
+      widget.delivery?.cancel(message.id);
       await messages.delete(message.id);
       await _load();
-      outcome = 'Message deleted.';
+      outcome = 'Deleted on this device.';
     } on G2dMessageException catch (error) {
       outcome = error.message;
     } catch (error) {

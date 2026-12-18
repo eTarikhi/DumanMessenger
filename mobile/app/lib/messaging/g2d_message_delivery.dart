@@ -113,6 +113,15 @@ class G2dMessageDelivery extends ChangeNotifier {
     await _attempt(record);
   }
 
+  /// Drops any in-flight outbound tracking for [messageId] so a local deletion is never
+  /// resubmitted by a background retry, and a later acknowledgement cannot act on it. This
+  /// touches only in-memory pending state: it does not change the protocol, ACK semantics,
+  /// generation handling, or any persisted record.
+  void cancel(String messageId) {
+    final _PendingSend? record = _pending.remove(messageId);
+    record?.timer?.cancel();
+  }
+
   /// Re-sends an already-persisted message under its original id (bounded attempts reset).
   Future<void> retry(String messageId) async {
     final _PendingSend? existing = _pending[messageId];
