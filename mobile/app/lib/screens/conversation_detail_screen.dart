@@ -172,6 +172,30 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
+  /// Re-submits an already-persisted message under its original id through the existing
+  /// [G2dMessageDelivery.retry] path (bounded attempts, receiver-side dedup). Nothing new is
+  /// created and the message is never removed; the transport is still unauthenticated and
+  /// unencrypted, so a successful retry is only "handed to the transport (unverified)".
+  Future<void> _retryMessage(G2dMessage message) async {
+    final G2dMessageDelivery? delivery = widget.delivery;
+    if (delivery == null || _busy) return;
+    setState(() => _busy = true);
+    String outcome;
+    try {
+      await delivery.retry(message.id);
+      await _load();
+      outcome = 'Re-queued for the transport (unverified).';
+    } on G2dMessageException catch (error) {
+      outcome = error.message;
+    } catch (error) {
+      outcome = 'Message was not re-sent: $error';
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(outcome)));
+  }
+
   Future<void> _deleteMessage(G2dMessage message) async {
     final bool? confirmed = await showDialog<bool>(
       context: context,
@@ -229,7 +253,7 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
       body: SafeArea(
         child: Column(
           children: <Widget>[
-            const _LocalOnlyBanner(),
+            _LocalOnlyBanner(hasTransport: widget.delivery != null),
             Expanded(child: _buildBody(context)),
             if (conversation != null) _buildComposer(context),
           ],
@@ -261,7 +285,7 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
       );
     }
     if (_messages!.isEmpty) {
-      return const _EmptyMessages();
+      return _EmptyMessages(hasTransport: widget.delivery != null);
     }
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
@@ -273,6 +297,14 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
           onDelete: _busy
               ? null
               : () => unawaited(_deleteMessage(message)),
+          // A failed message is the only one that can be retried, and only when a transport
+          // is wired. The retry re-uses [G2dMessageDelivery.retry], which re-sends the SAME
+          // logical id; it is bounded and never claims a secure delivery.
+          onRetry: (widget.delivery != null &&
+                  !_busy &&
+                  message.deliveryStatus == G2dDeliveryStatus.failed)
+              ? () => unawaited(_retryMessage(message))
+              : null,
         );
       },
     );
@@ -335,23 +367,39 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
 }
 
 class _LocalOnlyBanner extends StatelessWidget {
-  const _LocalOnlyBanner();
+  const _LocalOnlyBanner({required this.hasTransport});
+
+  /// Whether an application transport is wired for this conversation. When it is, the banner
+  /// says what actually happens (saved here, then handed to an unverified link); when it is
+  /// not, it keeps the plain local-only statement. Neither wording claims a secure or
+  /// confirmed delivery.
+  final bool hasTransport;
 
   @override
   Widget build(BuildContext context) {
     final ColorScheme colors = Theme.of(context).colorScheme;
     return Container(
-      key: const Key('conversation-detail-local-only'),
+      key: hasTransport
+          ? const Key('conversation-detail-transport-note')
+          : const Key('conversation-detail-local-only'),
       width: double.infinity,
       color: colors.secondaryContainer,
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
       child: Row(
         children: <Widget>[
-          Icon(Icons.phone_iphone, size: 18, color: colors.onSecondaryContainer),
+          Icon(
+            hasTransport ? Icons.wifi_tethering : Icons.phone_iphone,
+            size: 18,
+            color: colors.onSecondaryContainer,
+          ),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              'Local only: messages are saved on this device and are never sent.',
+              hasTransport
+                  ? 'Unverified transport: messages are saved on this device, then '
+                      'handed to an unauthenticated, unencrypted link. Nothing here is '
+                      'encrypted, authenticated or confirmed delivered.'
+                  : 'Local only: messages are saved on this device and are never sent.',
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: colors.onSecondaryContainer,
                   ),
@@ -364,7 +412,9 @@ class _LocalOnlyBanner extends StatelessWidget {
 }
 
 class _EmptyMessages extends StatelessWidget {
-  const _EmptyMessages();
+  const _EmptyMessages({required this.hasTransport});
+
+  final bool hasTransport;
 
   @override
   Widget build(BuildContext context) {
@@ -387,8 +437,11 @@ class _EmptyMessages extends StatelessWidget {
             ),
             const SizedBox(height: 6),
             Text(
-              'Write one below to store it on this device. There is no transport '
-              'yet, so nothing leaves the phone and no delivery state exists.',
+              hasTransport
+                  ? 'No messages on this device yet. Writing one saves it here first; '
+                      'Send then hands it to an unverified transport.'
+                  : 'Write one below to store it on this device. There is no transport '
+                      'yet, so nothing leaves the phone and no delivery state exists.',
               textAlign: TextAlign.center,
               style: Theme.of(context).textTheme.bodyMedium,
             ),
@@ -427,12 +480,16 @@ class _MissingConversation extends StatelessWidget {
 }
 
 class _MessageTile extends StatelessWidget {
-  const _MessageTile({required this.message, this.onDelete});
+  const _MessageTile({required this.message, this.onDelete, this.onRetry});
 
   final G2dMessage message;
 
   /// Null while an operation is running, so a second delete cannot be queued.
   final VoidCallback? onDelete;
+
+  /// Non-null only for a failed message when a transport is wired and nothing is busy; renders
+  /// the Retry affordance. Null otherwise, so a delivered or local-only message shows no retry.
+  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context) {
@@ -466,6 +523,17 @@ class _MessageTile extends StatelessWidget {
                   : Key('message-delivery-${message.id}'),
               style: Theme.of(context).textTheme.bodySmall,
             ),
+            // Only a failed message (with a transport wired) offers a retry.
+            if (onRetry != null)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  key: Key('message-retry-${message.id}'),
+                  onPressed: onRetry,
+                  icon: const Icon(Icons.refresh, size: 16),
+                  label: const Text('Retry'),
+                ),
+              ),
           ],
         ),
       ),

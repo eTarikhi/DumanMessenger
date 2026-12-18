@@ -1,0 +1,528 @@
+import 'dart:typed_data';
+
+import 'package:duman_messenger/app_routes.dart';
+import 'package:duman_messenger/conversations/conversation.dart';
+import 'package:duman_messenger/conversations/conversation_repository.dart';
+import 'package:duman_messenger/messages/message.dart';
+import 'package:duman_messenger/messages/message_repository.dart';
+import 'package:duman_messenger/messages/message_store.dart';
+import 'package:duman_messenger/messaging/g2d_message_delivery.dart';
+import 'package:duman_messenger/messaging/g2d_message_transport.dart';
+import 'package:duman_messenger/screens/conversation_detail_screen.dart';
+import 'package:duman_messenger/screens/conversation_list_screen.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+/// The conversation list as an inbox: per-conversation stored activity from the message
+/// repository, surfaced as a preview, a count and a time, with an honest "not delivered"
+/// marker. None of these tests assert delivery, authentication or encryption — they assert
+/// that what is *stored on this device* is shown truthfully.
+void main() {
+  G2dMessage message(
+    String id,
+    String conversationId,
+    String body,
+    int at, {
+    G2dDeliveryStatus delivery = G2dDeliveryStatus.none,
+  }) =>
+      G2dMessage(
+        id: id,
+        conversationId: conversationId,
+        body: body,
+        createdAtMillis: at,
+        localStatus: G2dMessageLocalStatus.storedLocally,
+        deliveryStatus: delivery,
+      );
+
+  G2dMessageRepository repo(List<G2dMessage> seeded) => G2dMessageRepository(
+        store: G2dInMemoryMessageStore(initial: seeded),
+      );
+
+  G2dConversation conversation(String id, String title) => G2dConversation(
+        id: id,
+        title: title,
+        createdAtMillis: 1000,
+        lastActivityMillis: 1000,
+      );
+
+  // --- repository.activityFor -------------------------------------------------
+
+  test('activityFor returns a none entry for every requested id when empty', () async {
+    final repository = repo(<G2dMessage>[]);
+    final result = await repository.activityFor(<String>['a', 'b']);
+    expect(result.keys.toSet(), <String>{'a', 'b'});
+    expect(result['a']!.count, 0);
+    expect(result['a']!.last, isNull);
+    expect(result['a']!.isEmpty, isTrue);
+  });
+
+  test('activityFor counts and picks the most recent message per conversation', () async {
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'first', 100),
+      message('m2', 'a', 'newest', 300),
+      message('m3', 'a', 'middle', 200),
+      message('m4', 'b', 'only b', 150),
+    ]);
+    final result = await repository.activityFor(<String>['a', 'b']);
+    expect(result['a']!.count, 3);
+    expect(result['a']!.last!.id, 'm2');
+    expect(result['b']!.count, 1);
+    expect(result['b']!.last!.body, 'only b');
+  });
+
+  test('activityFor breaks a time tie by the greater id', () async {
+    final repository = repo(<G2dMessage>[
+      message('aa', 'a', 'low id', 200),
+      message('zz', 'a', 'high id', 200),
+    ]);
+    final result = await repository.activityFor(<String>['a']);
+    expect(result['a']!.last!.id, 'zz');
+  });
+
+  test('activityFor ignores conversations that were not requested', () async {
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'in a', 100),
+      message('m2', 'b', 'in b', 200),
+    ]);
+    final result = await repository.activityFor(<String>['a']);
+    expect(result.keys, <String>['a']);
+    expect(result['a']!.count, 1);
+  });
+
+  test('activityFor with no ids loads nothing and returns an empty map', () async {
+    final repository = repo(<G2dMessage>[message('m1', 'a', 'x', 100)]);
+    final result = await repository.activityFor(<String>[]);
+    expect(result, isEmpty);
+  });
+
+  // --- conversation list widget ----------------------------------------------
+
+  Future<void> pumpList(
+    WidgetTester tester, {
+    required List<G2dConversation> conversations,
+    required List<G2dMessage> messages,
+  }) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationListScreen(
+          repository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(initial: conversations),
+          ),
+          messageRepository: repo(messages),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('a conversation with messages shows a preview, count and time',
+      (WidgetTester tester) async {
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[conversation('a', 'Alpha')],
+      messages: <G2dMessage>[
+        message('m1', 'a', 'older text', 1000),
+        message('m2', 'a', 'the newest line', 2000),
+      ],
+    );
+
+    expect(find.byKey(const Key('conversation-preview-a')), findsOneWidget);
+    expect(find.text('the newest line'), findsOneWidget);
+    // The count is asserted; the timestamp is rendered in the device's local time, so only
+    // its presence (not the exact digits) is checked here.
+    expect(find.textContaining('2 messages'), findsOneWidget);
+    expect(find.byKey(const Key('conversation-time-a')), findsOneWidget);
+    expect(find.text('No messages yet'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a conversation with no messages is shown as empty',
+      (WidgetTester tester) async {
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[conversation('a', 'Alpha')],
+      messages: <G2dMessage>[],
+    );
+
+    expect(find.text('No messages yet'), findsOneWidget);
+    expect(find.byKey(const Key('conversation-preview-a')), findsNothing);
+  });
+
+  testWidgets('a failed last message is marked not delivered',
+      (WidgetTester tester) async {
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[conversation('a', 'Alpha')],
+      messages: <G2dMessage>[
+        message('m1', 'a', 'did not go', 1000,
+            delivery: G2dDeliveryStatus.failed),
+      ],
+    );
+
+    expect(find.byKey(const Key('conversation-status-a')), findsOneWidget);
+    expect(find.text('Not delivered'), findsOneWidget);
+  });
+
+  testWidgets('an acknowledged last message is not marked not delivered',
+      (WidgetTester tester) async {
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[conversation('a', 'Alpha')],
+      messages: <G2dMessage>[
+        message('m1', 'a', 'went out', 1000,
+            delivery: G2dDeliveryStatus.receivedRemotelyUnverified),
+      ],
+    );
+
+    expect(find.text('Not delivered'), findsNothing);
+    expect(find.byKey(const Key('conversation-status-a')), findsNothing);
+  });
+
+  testWidgets('conversations are ordered by their most recent message',
+      (WidgetTester tester) async {
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[
+        conversation('a', 'Alpha'),
+        conversation('b', 'Beta'),
+      ],
+      messages: <G2dMessage>[
+        message('m1', 'a', 'older', 1000),
+        message('m2', 'b', 'newer', 5000),
+      ],
+    );
+
+    final double topB =
+        tester.getRect(find.byKey(const Key('conversation-preview-b'))).top;
+    final double topA =
+        tester.getRect(find.byKey(const Key('conversation-preview-a'))).top;
+    expect(topB, lessThan(topA));
+  });
+
+  testWidgets('the inbox refreshes when returning from a conversation',
+      (WidgetTester tester) async {
+    final messageRepository = repo(<G2dMessage>[]);
+    await tester.pumpWidget(
+      MaterialApp(
+        initialRoute: AppRoutes.conversations,
+        routes: <String, WidgetBuilder>{
+          AppRoutes.conversations: (_) => ConversationListScreen(
+                repository: G2dConversationRepository(
+                  store: G2dInMemoryConversationStore(
+                    initial: <G2dConversation>[conversation('a', 'Alpha')],
+                  ),
+                ),
+                messageRepository: messageRepository,
+              ),
+          AppRoutes.conversationDetail: (_) => _StoringDetailScreen(
+                onEnter: () =>
+                    messageRepository.insert(message('m1', 'a', 'the reply', 2000)),
+              ),
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Before opening the thread nothing is stored for it.
+    expect(find.text('No messages yet'), findsOneWidget);
+    expect(find.byKey(const Key('conversation-preview-a')), findsNothing);
+
+    // Open the conversation: the detail screen stores a message, then pops back to the list.
+    await tester.tap(find.text('Alpha'));
+    await tester.pumpAndSettle();
+
+    // Returning re-reads stored activity, so the row now shows the new preview and count.
+    expect(find.byKey(const Key('conversation-preview-a')), findsOneWidget);
+    expect(find.text('the reply'), findsOneWidget);
+    expect(find.textContaining('1 message'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a failing activity read falls back without blanking the list',
+      (WidgetTester tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationListScreen(
+          repository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository:
+              G2dMessageRepository(store: _ThrowingMessageStore()),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // The conversation is still shown; only the preview is unknown.
+    expect(find.text('Alpha'), findsOneWidget);
+    expect(find.text('No messages yet'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  // --- detail screen honesty --------------------------------------------------
+
+  testWidgets('detail screen with a transport wired does not claim "never sent"',
+      (WidgetTester tester) async {
+    final delivery = G2dMessageDelivery(
+      repository: repo(<G2dMessage>[]),
+      transport: _FakeTransport(),
+      conversationId: 'a',
+    );
+    addTearDown(delivery.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repo(<G2dMessage>[]),
+          delivery: delivery,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('conversation-detail-transport-note')),
+        findsOneWidget);
+    expect(find.byKey(const Key('conversation-detail-local-only')),
+        findsNothing);
+    expect(find.textContaining('never sent'), findsNothing);
+    // Still honest: no secure/confirmed claim.
+    expect(find.textContaining('encrypted'), findsWidgets);
+  });
+
+  testWidgets('detail screen without a transport keeps the local-only banner',
+      (WidgetTester tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repo(<G2dMessage>[]),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('conversation-detail-local-only')),
+        findsOneWidget);
+    expect(find.byKey(const Key('conversation-detail-transport-note')),
+        findsNothing);
+  });
+
+  // --- retry a failed message (wires the existing G2dMessageDelivery.retry) --
+
+  Future<void> pumpDetailWithDelivery(
+    WidgetTester tester, {
+    required G2dMessageRepository repository,
+    required G2dMessageTransport transport,
+  }) async {
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: transport,
+      conversationId: 'a',
+    );
+    addTearDown(delivery.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repository,
+          delivery: delivery,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('a failed message offers Retry and re-sends under the same id',
+      (WidgetTester tester) async {
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'did not go', 1000,
+          delivery: G2dDeliveryStatus.failed),
+    ]);
+    // A transport that stays unavailable, with the bounded retry reduced to a single
+    // immediate attempt, so the retry path runs to a terminal state and leaves no live
+    // timer behind at test teardown.
+    final transport = _ControlledTransport(
+      ready: true,
+      result: G2dSendResult.unavailable,
+    );
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: transport,
+      conversationId: 'a',
+      maxSendAttempts: 1,
+      retryDelay: Duration.zero,
+    );
+    addTearDown(delivery.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repository,
+          delivery: delivery,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // A failed message surfaces the retry affordance.
+    expect(find.byKey(const Key('message-retry-m1')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('message-retry-m1')));
+    await tester.pumpAndSettle();
+
+    // Retry re-submitted the SAME logical id through the transport, and created no second
+    // message: the local copy is preserved and deduplicated on the original id.
+    expect(transport.sendCalls, greaterThanOrEqualTo(1));
+    final after = await repository.listFor('a');
+    expect(after.length, 1);
+    expect(after.single.id, 'm1');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a delivered message shows no Retry affordance',
+      (WidgetTester tester) async {
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'went out', 1000,
+          delivery: G2dDeliveryStatus.receivedRemotelyUnverified),
+    ]);
+    await pumpDetailWithDelivery(
+      tester,
+      repository: repository,
+      transport: _ControlledTransport(
+          ready: true, result: G2dSendResult.accepted),
+    );
+
+    expect(find.byKey(const Key('message-retry-m1')), findsNothing);
+  });
+
+  testWidgets('a local-only (no transport) failed message shows no Retry',
+      (WidgetTester tester) async {
+    // No delivery wired: nothing can be retried, so the affordance must not appear even
+    // for a message carried a failed status.
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repo(<G2dMessage>[
+            message('m1', 'a', 'did not go', 1000,
+                delivery: G2dDeliveryStatus.failed),
+          ]),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('message-retry-m1')), findsNothing);
+  });
+}
+
+class _ControlledTransport implements G2dMessageTransport {
+  _ControlledTransport({required this.ready, required this.result});
+
+  bool ready;
+  G2dSendResult result;
+  int sendCalls = 0;
+
+  @override
+  bool get isReady => ready;
+
+  @override
+  Future<G2dSendResult> send(Uint8List envelope) async {
+    sendCalls += 1;
+    return result;
+  }
+
+  @override
+  Stream<Uint8List> get inboundEnvelopes => const Stream<Uint8List>.empty();
+
+  @override
+  Stream<bool> get linkUp => const Stream<bool>.empty();
+}
+
+class _ThrowingMessageStore implements G2dMessageStore {
+  @override
+  String get storeKind => 'throwing';
+
+  @override
+  bool get isPersistent => true;
+
+  @override
+  Future<List<G2dMessage>> load() async {
+    throw const G2dMessageException('unreadable slot');
+  }
+
+  @override
+  Future<void> save(List<G2dMessage> messages) async {}
+}
+
+class _FakeTransport implements G2dMessageTransport {
+  @override
+  bool get isReady => false;
+
+  @override
+  Future<G2dSendResult> send(Uint8List envelope) async =>
+      G2dSendResult.unavailable;
+
+  @override
+  Stream<Uint8List> get inboundEnvelopes => const Stream<Uint8List>.empty();
+
+  @override
+  Stream<bool> get linkUp => const Stream<bool>.empty();
+}
+
+/// Stand-in for the detail route: on its first frame it runs [onEnter] (which mutates the
+/// shared message store) and then pops itself, so the test can observe the conversation list
+/// refreshing after a real navigation round-trip.
+class _StoringDetailScreen extends StatefulWidget {
+  const _StoringDetailScreen({required this.onEnter});
+
+  final Future<void> Function() onEnter;
+
+  @override
+  State<_StoringDetailScreen> createState() => _StoringDetailScreenState();
+}
+
+class _StoringDetailScreenState extends State<_StoringDetailScreen> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await widget.onEnter();
+      if (mounted) {
+        Navigator.of(context).pop();
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      const Scaffold(body: Center(child: Text('detail')));
+}

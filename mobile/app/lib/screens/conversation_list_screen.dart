@@ -5,17 +5,21 @@ import 'package:flutter/material.dart';
 import '../app_routes.dart';
 import '../conversations/conversation.dart';
 import '../conversations/conversation_repository.dart';
+import '../messages/message.dart';
 import '../messages/message_repository.dart';
 import '../widgets/foundation_notice.dart';
 
 /// The application's home surface: the user's own conversations.
 ///
-/// Only what the repository can actually do is offered. Conversations are created
-/// and listed through [G2dConversationRepository]; the screen reads
-/// [G2dConversationRepository.isPersistent] and says plainly that today's store
-/// keeps nothing across a restart instead of letting the list imply otherwise.
-/// There is no message, delivery, encryption or peer anywhere on this screen,
-/// because none of it exists.
+/// Conversations are created and listed through [G2dConversationRepository]; the screen reads
+/// [G2dConversationRepository.isPersistent] and says plainly when the store keeps nothing
+/// across a restart instead of letting the list imply otherwise. When a [messageRepository] is
+/// wired (it is in the running app) each row also shows that conversation's stored activity —
+/// the most recent message as a one-line preview, how many messages are on this device, and the
+/// time of the latest one — so the home screen reads like an inbox rather than a blank list.
+/// A message whose last transport attempt failed is marked honestly as not delivered. None of
+/// this claims a message was delivered, authenticated or encrypted: it is a summary of what is
+/// stored locally on this device.
 class ConversationListScreen extends StatefulWidget {
   const ConversationListScreen({super.key, this.repository, this.messageRepository});
 
@@ -40,6 +44,11 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
   List<G2dConversation>? _conversations;
   String? _loadError;
 
+  /// Stored activity per conversation id, or `null` when no message repository is wired
+  /// (the fallback used by list-only tests) or when the activity read itself failed. When
+  /// null, rows fall back to the neutral "No messages yet" subtitle rather than guessing.
+  Map<String, G2dConversationActivity>? _activity;
+
   @override
   void initState() {
     super.initState();
@@ -51,11 +60,25 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
   Future<void> _load() async {
     try {
       final List<G2dConversation> loaded = await _repository.list();
+      Map<String, G2dConversationActivity>? activity;
+      final G2dMessageRepository? messages = widget.messageRepository;
+      if (messages != null) {
+        try {
+          activity = await messages.activityFor(
+            loaded.map((G2dConversation conversation) => conversation.id),
+          );
+        } catch (_) {
+          // A failed activity read must not blank the conversation list: the threads are
+          // still real, only their preview is unknown. Fall back to the neutral subtitle.
+          activity = null;
+        }
+      }
       if (!mounted) {
         return;
       }
       setState(() {
-        _conversations = loaded;
+        _conversations = _orderedByActivity(loaded, activity);
+        _activity = activity;
         _loadError = null;
       });
     } catch (error) {
@@ -66,6 +89,45 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
         _conversations = const <G2dConversation>[];
         _loadError = error.toString();
       });
+    }
+  }
+
+  /// Newest stored message first; conversations with no messages keep their existing
+  /// (repository-supplied) order after them. When [activity] is unavailable the input order
+  /// is preserved untouched.
+  List<G2dConversation> _orderedByActivity(
+    List<G2dConversation> conversations,
+    Map<String, G2dConversationActivity>? activity,
+  ) {
+    if (activity == null) {
+      return conversations;
+    }
+    final List<G2dConversation> ordered = List<G2dConversation>.of(conversations);
+    int rank(G2dConversation conversation) =>
+        activity[conversation.id]?.last?.createdAtMillis ??
+        conversation.lastActivityMillis;
+    ordered.sort((G2dConversation a, G2dConversation b) {
+      final int byActivity = rank(b).compareTo(rank(a));
+      return byActivity != 0 ? byActivity : a.id.compareTo(b.id);
+    });
+    return ordered;
+  }
+
+  /// Opens a conversation and refreshes the inbox once the user returns to the list.
+  ///
+  /// The list route stays mounted beneath the detail route, so [initState] does not run again
+  /// when the thread is popped. Without this, a message sent or received while the conversation
+  /// was open would leave a stale preview, count and time on its row — the common case in a
+  /// messenger, where you open a thread, write, and go back. Awaiting the push and reloading on
+  /// return is the least invasive way to keep the home screen truthful: it still reads only what
+  /// is stored locally and asserts nothing about delivery, authentication or encryption.
+  Future<void> _openConversation(String conversationId) async {
+    await Navigator.of(context).pushNamed(
+      AppRoutes.conversationDetail,
+      arguments: conversationId,
+    );
+    if (mounted) {
+      await _load();
     }
   }
 
@@ -295,11 +357,8 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
           child: ListTile(
             leading: const Icon(Icons.chat_bubble_outline),
             title: Text(conversation.title),
-            subtitle: const Text('No messages yet'),
-            onTap: () => Navigator.of(context).pushNamed(
-              AppRoutes.conversationDetail,
-              arguments: conversation.id,
-            ),
+            subtitle: _buildSubtitle(conversation),
+            onTap: () => unawaited(_openConversation(conversation.id)),
             trailing: PopupMenuButton<String>(
               key: Key('conversation-menu-${conversation.id}'),
               tooltip: 'Conversation actions',
@@ -326,6 +385,83 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
       },
     );
   }
+
+  /// The row's second and third lines: a one-line preview of the most recent stored
+  /// message, its time, and — only when that message's last transport attempt failed — an
+  /// honest "not delivered" marker. With no message repository wired, or a conversation with
+  /// no stored messages, this is the neutral "No messages yet". It never claims a message was
+  /// delivered, authenticated or encrypted.
+  Widget _buildSubtitle(G2dConversation conversation) {
+    final G2dConversationActivity? activity = _activity?[conversation.id];
+    if (activity == null || activity.isEmpty) {
+      return const Text('No messages yet');
+    }
+    final G2dMessage last = activity.last!;
+    final bool notDelivered =
+        last.deliveryStatus == G2dDeliveryStatus.failed;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Text(
+          _previewText(last.body),
+          key: Key('conversation-preview-${conversation.id}'),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        const SizedBox(height: 2),
+        Row(
+          children: <Widget>[
+            Text(
+              '${activity.count} ${activity.count == 1 ? 'message' : 'messages'} '
+              '· ${_formatTimestamp(last.createdAtMillis)}',
+              key: Key('conversation-time-${conversation.id}'),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            if (notDelivered) ...<Widget>[
+              const SizedBox(width: 8),
+              Icon(
+                Icons.error_outline,
+                size: 14,
+                color: Theme.of(context).colorScheme.error,
+              ),
+              const SizedBox(width: 2),
+              Text(
+                'Not delivered',
+                key: Key('conversation-status-${conversation.id}'),
+                style: Theme.of(context)
+                    .textTheme
+                    .bodySmall
+                    ?.copyWith(color: Theme.of(context).colorScheme.error),
+              ),
+            ],
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+/// Collapses internal whitespace and clips a stored body to a single preview line.
+///
+/// The stored text is never mutated — this only shapes what the list shows. A body that is
+/// already short is returned unchanged (so a test can match it exactly); a long body is cut at
+/// [maxLength] and marked with an ellipsis.
+String _previewText(String body, {int maxLength = 80}) {
+  final String singleLine = body.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (singleLine.length <= maxLength) {
+    return singleLine;
+  }
+  return '${singleLine.substring(0, maxLength).trimRight()}…';
+}
+
+/// A stable, device-clock timestamp for the list row, formatted the same way the detail
+/// screen labels a message. It is the device's own time and can be wrong, which the detail
+/// screen already states; here it is only an ordering hint next to a preview.
+String _formatTimestamp(int millis) {
+  final DateTime time = DateTime.fromMillisecondsSinceEpoch(millis);
+  String two(int value) => value.toString().padLeft(2, '0');
+  return '${time.year}-${two(time.month)}-${two(time.day)} '
+      '${two(time.hour)}:${two(time.minute)}';
 }
 
 class _EmptyState extends StatelessWidget {

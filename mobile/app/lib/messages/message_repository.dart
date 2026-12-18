@@ -26,6 +26,27 @@ enum G2dReceiveOutcome {
   conflict,
 }
 
+/// How much stored activity one conversation has, for the conversation list.
+///
+/// It is deliberately thin: a count and the most recent stored message, or `null` when the
+/// conversation has none. It carries no delivery promise — [last] is the message whatever its
+/// [G2dMessage.deliveryStatus], and a caller that shows a status hint must read that field and
+/// describe it honestly. A count of zero is a real answer, not an error.
+class G2dConversationActivity {
+  const G2dConversationActivity({required this.count, this.last});
+
+  /// Number of messages stored for the conversation on this device.
+  final int count;
+
+  /// The most recently created stored message, or `null` when there are none.
+  final G2dMessage? last;
+
+  bool get isEmpty => count == 0 || last == null;
+
+  static const G2dConversationActivity none =
+      G2dConversationActivity(count: 0, last: null);
+}
+
 class G2dMessageRepository {
   G2dMessageRepository({
     required this.store,
@@ -54,6 +75,55 @@ class G2dMessageRepository {
       return byTime != 0 ? byTime : a.id.compareTo(b.id);
     });
     return List<G2dMessage>.unmodifiable(matching);
+  }
+
+  /// Per-conversation stored activity for the conversation list.
+  ///
+  /// The store is read **once** and summarised for every requested id, so a list of many
+  /// conversations costs one document load rather than one per row. Every requested id is
+  /// present in the returned map — with [G2dConversationActivity.none] when it has no stored
+  /// messages — so the caller never has to guess whether a missing key means "empty" or
+  /// "not asked". [last] is the message with the greatest creation time (ties broken by id),
+  /// which is what the list shows as the preview. This is a read: it writes nothing and makes
+  /// no claim about any message leaving the device.
+  Future<Map<String, G2dConversationActivity>> activityFor(
+    Iterable<String> conversationIds,
+  ) async {
+    final Set<String> requested = conversationIds.toSet();
+    final Map<String, G2dConversationActivity> result =
+        <String, G2dConversationActivity>{
+      for (final String id in requested) id: G2dConversationActivity.none,
+    };
+    if (requested.isEmpty) {
+      return result;
+    }
+    final List<G2dMessage> all = await store.load();
+    for (final G2dMessage message in all) {
+      if (!requested.contains(message.conversationId)) {
+        continue;
+      }
+      final G2dConversationActivity current =
+          result[message.conversationId]!;
+      result[message.conversationId] = G2dConversationActivity(
+        count: current.count + 1,
+        last: _moreRecent(message, current.last),
+      );
+    }
+    return result;
+  }
+
+  /// The later of two messages by creation time, ties broken by id; `null` loses to any
+  /// message so the first one seen becomes [G2dConversationActivity.last].
+  static G2dMessage _moreRecent(G2dMessage candidate, G2dMessage? current) {
+    if (current == null) {
+      return candidate;
+    }
+    final int byTime =
+        candidate.createdAtMillis.compareTo(current.createdAtMillis);
+    if (byTime != 0) {
+      return byTime > 0 ? candidate : current;
+    }
+    return candidate.id.compareTo(current.id) >= 0 ? candidate : current;
   }
 
   /// Stores [body] locally in [conversationId] under a freshly generated id.
