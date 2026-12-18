@@ -676,6 +676,82 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  // --- timestamp readability (STEP 8) ----------------------------------------
+
+  Future<void> pumpDetailWithTime(
+    WidgetTester tester,
+    G2dMessageRepository repository, {
+    bool use24 = false,
+  }) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (BuildContext context) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(alwaysUse24HourFormat: use24),
+            child: ConversationDetailScreen(
+              conversationId: 'a',
+              conversationRepository: G2dConversationRepository(
+                store: G2dInMemoryConversationStore(
+                  initial: <G2dConversation>[conversation('a', 'Alpha')],
+                ),
+              ),
+              messageRepository: repository,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('an earlier message shows a localized date and a 24-hour time',
+      (WidgetTester tester) async {
+    final when = DateTime(2020, 1, 2, 15, 30);
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'body', when.millisecondsSinceEpoch),
+    ]);
+    await pumpDetailWithTime(tester, repository, use24: true);
+    final label = tester.widget<Text>(find.textContaining('Saved on this device'));
+    expect(label.data, contains('2020')); // date shown for an earlier message
+    expect(label.data, contains('15:30')); // 24-hour time honoured
+  });
+
+  testWidgets('an earlier message honours the 12-hour preference',
+      (WidgetTester tester) async {
+    final when = DateTime(2020, 1, 2, 15, 30);
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'body', when.millisecondsSinceEpoch),
+    ]);
+    await pumpDetailWithTime(tester, repository, use24: false);
+    final label = tester.widget<Text>(find.textContaining('Saved on this device'));
+    expect(label.data, contains('3:30'));
+    expect(label.data, contains('PM')); // 12-hour AM/PM honoured
+  });
+
+  testWidgets('a message created today shows the time without a date',
+      (WidgetTester tester) async {
+    final now = DateTime.now();
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'body', now.millisecondsSinceEpoch),
+    ]);
+    await pumpDetailWithTime(tester, repository, use24: true);
+    final label = tester.widget<Text>(find.textContaining('Saved on this device'));
+    expect(label.data, contains(':')); // a time is shown
+    expect(label.data, isNot(contains(now.year.toString()))); // no date for today
+  });
+
+  testWidgets('both incoming and outgoing messages display a timestamp',
+      (WidgetTester tester) async {
+    final repository = repo(<G2dMessage>[
+      message('out1', 'a', 'mine', DateTime(2020, 1, 2, 9, 0).millisecondsSinceEpoch),
+      message('in1', 'a', 'theirs',
+          DateTime(2020, 1, 3, 9, 0).millisecondsSinceEpoch, incoming: true),
+    ]);
+    await pumpDetailWithTime(tester, repository, use24: true);
+    // Both earlier messages render their stored date.
+    expect(find.textContaining('2020'), findsNWidgets(2));
+  });
+
   // --- detail screen honesty --------------------------------------------------
 
   testWidgets('detail screen with a transport wired does not claim "never sent"',

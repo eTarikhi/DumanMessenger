@@ -665,7 +665,7 @@ class _MessageTile extends StatelessWidget {
             // where the text is. A message handed to the transport reports its honest,
             // explicitly-unverified delivery state and never a read receipt.
             Text(
-              _deliveryLabel(message),
+              _deliveryLabel(context, message),
               key: message.deliveryStatus == G2dDeliveryStatus.none
                   ? null
                   : Key('message-delivery-${message.id}'),
@@ -688,10 +688,12 @@ class _MessageTile extends StatelessWidget {
     );
   }
 
-  /// Maps a message's delivery lifecycle to a truthful label. None of these words claim
-  /// authentication, encryption, delivery, or a read receipt.
-  static String _deliveryLabel(G2dMessage message) {
-    final String clock = _clockLabel(message);
+  /// Maps a message's delivery lifecycle to a truthful label ending in a compact, localized
+  /// timestamp. None of these words claim authentication, encryption, delivery, or a read
+  /// receipt. The timestamp is derived solely from [G2dMessage.createdAtMillis] — never from a
+  /// delivery time, the current time, or a fabricated value.
+  static String _deliveryLabel(BuildContext context, G2dMessage message) {
+    final String clock = _localizedTimestamp(context, message.createdAtMillis);
     return switch (message.deliveryStatus) {
       G2dDeliveryStatus.none => message.localStatus ==
               G2dMessageLocalStatus.storedLocally
@@ -708,13 +710,23 @@ class _MessageTile extends StatelessWidget {
     };
   }
 
-  static String _clockLabel(G2dMessage message) {
-    final DateTime when = DateTime.fromMillisecondsSinceEpoch(message.createdAtMillis);
-    return '${when.year.toString().padLeft(4, '0')}-'
-        '${when.month.toString().padLeft(2, '0')}-'
-        '${when.day.toString().padLeft(2, '0')} '
-        '${when.hour.toString().padLeft(2, '0')}:'
-        '${when.minute.toString().padLeft(2, '0')}';
+  /// A compact, localized timestamp from [createdAtMillis]: today's messages show only a
+  /// localized time (honouring the platform 12/24-hour preference); earlier messages show a
+  /// localized full date and time. Uses Flutter's built-in [MaterialLocalizations] so no extra
+  /// formatting dependency is needed. The model guarantees a positive timestamp, so no value is
+  /// fabricated and this never throws.
+  static String _localizedTimestamp(BuildContext context, int createdAtMillis) {
+    final DateTime when = DateTime.fromMillisecondsSinceEpoch(createdAtMillis);
+    final MaterialLocalizations localizations = MaterialLocalizations.of(context);
+    final bool use24Hour = MediaQuery.of(context).alwaysUse24HourFormat;
+    final String time = localizations.formatTimeOfDay(
+      TimeOfDay.fromDateTime(when),
+      alwaysUse24HourFormat: use24Hour,
+    );
+    final DateTime now = DateTime.now();
+    final bool isToday =
+        when.year == now.year && when.month == now.month && when.day == now.day;
+    return isToday ? time : '${localizations.formatFullDate(when)} · $time';
   }
 }
 
