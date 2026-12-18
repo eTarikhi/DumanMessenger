@@ -948,6 +948,63 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets(
+      'inbox survives 2x text scale on a narrow viewport with unread + failed last message',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (BuildContext context, Widget? child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: TextScaler.linear(2.0)),
+          child: child!,
+        ),
+        home: ConversationListScreen(
+          repository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[
+                conversation('a', 'A very long conversation title that must wrap cleanly'),
+              ],
+            ),
+          ),
+          messageRepository: repo(<G2dMessage>[
+            message('m1', 'a', 'older incoming line', 2000, incoming: true),
+            message('m2', 'a',
+                'پیش‌نمایش طولی 1234 with additional text to force wrapping at large scale',
+                3000,
+                incoming: true,
+                delivery: G2dDeliveryStatus.failed),
+          ]),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // No layout exception at 2x on a narrow phone viewport.
+    expect(tester.takeException(), isNull);
+    // Bring the conversation row into view (at 2x it may sit below the fold).
+    for (var i = 0;
+        i < 6 && find.byKey(const Key('conversation-a')).evaluate().isEmpty;
+        i++) {
+      await tester.drag(find.byType(ListView), const Offset(0, -140));
+      await tester.pumpAndSettle();
+    }
+    await tester.drag(find.byType(ListView), const Offset(0, -140));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    // The conversation is still rendered and its row (tap target) present.
+    expect(find.byKey(const Key('conversation-title-a')), findsOneWidget);
+    expect(find.byKey(const Key('conversation-a')), findsOneWidget);
+    // Unread state is represented.
+    expect(find.byKey(const Key('conversation-unread-a')), findsOneWidget);
+    // Failed delivery state is represented.
+    expect(find.text('Not delivered'), findsOneWidget);
+    // Search field remains rendered/usable.
+    expect(find.byKey(const Key('conversation-search')), findsOneWidget);
+  });
+
   // --- detail screen honesty --------------------------------------------------
 
   testWidgets('detail screen with a transport wired does not claim "never sent"',

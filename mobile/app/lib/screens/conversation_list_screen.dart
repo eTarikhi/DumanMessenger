@@ -534,42 +534,47 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
           overflow: TextOverflow.ellipsis,
         ),
         const SizedBox(height: 2),
-        Row(
+        // Wrap (not Row) so the count/time, unread badge and Not-delivered marker flow to a
+        // second line at large text scales / narrow widths instead of overflowing — no state is
+        // truncated or hidden. At normal sizes it renders on a single line as before.
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
           children: <Widget>[
-            Expanded(
-              child: Text(
-                '${activity.count} ${activity.count == 1 ? 'message' : 'messages'} '
-                '· ${localizedCompactTimestamp(context, last.createdAtMillis)}',
-                key: Key('conversation-time-${conversation.id}'),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
+            Text(
+              '${activity.count} ${activity.count == 1 ? 'message' : 'messages'} '
+              '· ${localizedCompactTimestamp(context, last.createdAtMillis)}',
+              key: Key('conversation-time-${conversation.id}'),
+              style: Theme.of(context).textTheme.bodySmall,
             ),
-            if (activity.unread > 0) ...<Widget>[
-              const SizedBox(width: 8),
+            if (activity.unread > 0)
               _UnreadBadge(
                 key: Key('conversation-unread-${conversation.id}'),
                 count: activity.unread,
               ),
-            ],
-            if (notDelivered) ...<Widget>[
-              const SizedBox(width: 8),
-              Icon(
-                Icons.error_outline,
-                size: 14,
-                color: Theme.of(context).colorScheme.error,
+            if (notDelivered)
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(
+                    Icons.error_outline,
+                    size: 14,
+                    color: Theme.of(context).colorScheme.error,
+                  ),
+                  const SizedBox(width: 2),
+                  Flexible(
+                    child: Text(
+                      'Not delivered',
+                      key: Key('conversation-status-${conversation.id}'),
+                      maxLines: 2,
+                      style: Theme.of(context)
+                          .textTheme
+                          .bodySmall
+                          ?.copyWith(color: Theme.of(context).colorScheme.error),
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(width: 2),
-              Text(
-                'Not delivered',
-                key: Key('conversation-status-${conversation.id}'),
-                style: Theme.of(context)
-                    .textTheme
-                    .bodySmall
-                    ?.copyWith(color: Theme.of(context).colorScheme.error),
-              ),
-            ],
           ],
         ),
       ],
