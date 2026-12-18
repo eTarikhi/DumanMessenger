@@ -55,6 +55,30 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
   String? _loadError;
   bool _busy = false;
 
+  /// Keeps the conversation pinned to the newest message. [_firstLayoutDone] drives a forced
+  /// jump to the bottom the first time messages render; afterwards the list only follows new
+  /// content while the user is already near the bottom, so scrolling up into history is never
+  /// yanked away by an async delivery-state refresh.
+  final ScrollController _scrollController = ScrollController();
+  bool _firstLayoutDone = false;
+
+  bool get _isNearBottom {
+    if (!_scrollController.hasClients) {
+      return true;
+    }
+    final ScrollPosition position = _scrollController.position;
+    return position.pixels >= position.maxScrollExtent - 120;
+  }
+
+  void _scrollToBottom({required bool force}) {
+    if (!_scrollController.hasClients) {
+      return;
+    }
+    if (force || _isNearBottom) {
+      _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -66,6 +90,7 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
   void dispose() {
     widget.delivery?.removeListener(_onDeliveryChanged);
     _composer.dispose();
+    _scrollController.dispose();
     super.dispose();
   }
 
@@ -100,6 +125,13 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
         _conversation = conversation;
         _messages = messages;
         _loadError = null;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) {
+          return;
+        }
+        _scrollToBottom(force: !_firstLayoutDone);
+        _firstLayoutDone = true;
       });
     } catch (error) {
       if (!mounted) {
@@ -288,6 +320,7 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
       return _EmptyMessages(hasTransport: widget.delivery != null);
     }
     return ListView.builder(
+      controller: _scrollController,
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
       itemCount: _messages!.length,
       itemBuilder: (BuildContext context, int index) {

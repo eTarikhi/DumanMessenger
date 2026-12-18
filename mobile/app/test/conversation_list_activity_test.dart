@@ -532,6 +532,33 @@ void main() {
 
     expect(find.byKey(const Key('message-retry-m1')), findsNothing);
   });
+
+  testWidgets('detail screen opens scrolled to the newest message',
+      (WidgetTester tester) async {
+    final msgs = <G2dMessage>[
+      for (var i = 0; i < 30; i++) message('m$i', 'a', 'body $i', 1000 + i),
+    ];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repo(msgs),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // The newest message is on screen; the oldest has scrolled out of the built window,
+    // so opening a thread lands at the latest message like a messenger should.
+    expect(find.text('body 29'), findsOneWidget);
+    expect(find.text('body 0'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {
