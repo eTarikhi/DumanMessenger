@@ -146,6 +146,13 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
     );
     if (mounted) {
       await _load();
+      // A body search may still be active while the thread was open. [_load] refreshes the
+      // conversations and their previews, but the message-body match set is computed separately;
+      // recompute it so the filtered results stay consistent with what is actually stored after
+      // returning (e.g. a matching message added, edited or deleted inside the thread).
+      if (_query.trim().isNotEmpty) {
+        await _refreshMatches(_query);
+      }
     }
   }
 

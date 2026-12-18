@@ -486,6 +486,61 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('body-search results refresh after returning from a conversation',
+      (WidgetTester tester) async {
+    final convRepo = G2dConversationRepository(
+      store: G2dInMemoryConversationStore(
+        initial: <G2dConversation>[conversation('a', 'Alpha')],
+      ),
+    );
+    final msgRepo = repo(<G2dMessage>[
+      message('m1', 'a', 'secret token', 100),
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        initialRoute: AppRoutes.conversations,
+        routes: <String, WidgetBuilder>{
+          AppRoutes.conversations: (_) => ConversationListScreen(
+                repository: convRepo,
+                messageRepository: msgRepo,
+              ),
+          AppRoutes.conversationDetail: (BuildContext context) {
+            final String id =
+                ModalRoute.of(context)!.settings.arguments! as String;
+            return ConversationDetailScreen(
+              conversationId: id,
+              conversationRepository: convRepo,
+              messageRepository: msgRepo,
+            );
+          },
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 'token' matches Alpha only via its message body.
+    await tester.enterText(
+        find.byKey(const Key('conversation-search')), 'token');
+    await tester.pumpAndSettle();
+    expect(find.text('Alpha'), findsOneWidget);
+
+    // Open Alpha and delete the matching message.
+    await tester.tap(find.text('Alpha'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('message-delete-m1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('message-delete-confirm')));
+    await tester.pumpAndSettle();
+
+    // Returning must recompute the body match against the updated store: with 'token' gone,
+    // Alpha is no longer a result and the empty note shows (previously it stayed listed).
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('Alpha'), findsNothing);
+    expect(find.byKey(const Key('conversation-search-empty')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   // --- detail screen honesty --------------------------------------------------
 
   test('deleting a message recounts unread and refreshes the preview', () async {
