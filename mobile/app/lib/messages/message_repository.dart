@@ -126,6 +126,29 @@ class G2dMessageRepository {
     return candidate.id.compareTo(current.id) >= 0 ? candidate : current;
   }
 
+  /// Conversation ids on this device that have at least one stored message whose body
+  /// contains [query], case-insensitively.
+  ///
+  /// The store is read **once** and scanned, so a search costs one document load rather
+  /// than one per conversation. The query is trimmed; an empty or whitespace-only query
+  /// matches nothing (returns an empty set) rather than everything, so callers only invoke
+  /// it for a real search term. This is a read: it writes nothing and makes no claim about
+  /// any message leaving the device.
+  Future<Set<String>> conversationIdsMatching(String query) async {
+    final String needle = query.trim().toLowerCase();
+    if (needle.isEmpty) {
+      return const <String>{};
+    }
+    final List<G2dMessage> all = await store.load();
+    final Set<String> ids = <String>{};
+    for (final G2dMessage message in all) {
+      if (message.body.toLowerCase().contains(needle)) {
+        ids.add(message.conversationId);
+      }
+    }
+    return ids;
+  }
+
   /// Stores [body] locally in [conversationId] under a freshly generated id.
   ///
   /// Throws [G2dMessageException] for an unusable body, and rethrows whatever the

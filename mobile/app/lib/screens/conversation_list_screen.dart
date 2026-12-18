@@ -49,12 +49,25 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
   /// null, rows fall back to the neutral "No messages yet" subtitle rather than guessing.
   Map<String, G2dConversationActivity>? _activity;
 
+  /// Home-screen search. [ _query] is the current term; [_matchedIds] is the set of
+  /// conversation ids whose stored message bodies contain it (empty until computed). A
+  /// conversation is shown when its title matches the term OR it is in [_matchedIds].
+  final TextEditingController _searchController = TextEditingController();
+  String _query = '';
+  Set<String> _matchedIds = const <String>{};
+
   @override
   void initState() {
     super.initState();
     _repository = widget.repository ??
         G2dConversationRepository(store: G2dInMemoryConversationStore());
     unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
   }
 
   Future<void> _load() async {
@@ -129,6 +142,62 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
     if (mounted) {
       await _load();
     }
+  }
+
+  void _onQueryChanged(String query) {
+    setState(() {
+      _query = query;
+      if (query.trim().isEmpty) {
+        _matchedIds = const <String>{};
+      }
+    });
+    if (query.trim().isNotEmpty) {
+      unawaited(_refreshMatches(query));
+    }
+  }
+
+  /// Best-effort message-body match. If the read fails, matching falls back to titles only
+  /// (the list stays usable); search never blanks the threads or claims anything about them.
+  Future<void> _refreshMatches(String query) async {
+    final G2dMessageRepository? messages = widget.messageRepository;
+    if (messages == null) {
+      return;
+    }
+    try {
+      final Set<String> ids = await messages.conversationIdsMatching(query);
+      if (!mounted || _query != query) {
+        return; // stale response guard: only apply if the term is still what the user typed.
+      }
+      setState(() => _matchedIds = ids);
+    } catch (_) {
+      if (!mounted || _query != query) {
+        return;
+      }
+      setState(() => _matchedIds = const <String>{});
+    }
+  }
+
+  void _clearSearch() {
+    _searchController.clear();
+    setState(() {
+      _query = '';
+      _matchedIds = const <String>{};
+    });
+  }
+
+  /// The rows to show for the current query: all conversations when the search is empty,
+  /// otherwise those whose title contains the term (case-insensitive) or that have a stored
+  /// message body matching it. Ordering from [_orderedByActivity] is preserved.
+  List<G2dConversation> _visibleConversations(List<G2dConversation> all) {
+    final String needle = _query.trim().toLowerCase();
+    if (needle.isEmpty) {
+      return all;
+    }
+    return all
+        .where((G2dConversation conversation) =>
+            conversation.title.toLowerCase().contains(needle) ||
+            _matchedIds.contains(conversation.id))
+        .toList(growable: false);
   }
 
   Future<void> _createConversation() async {
@@ -343,46 +412,89 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
         loadError: _loadError,
       );
     }
-    return ListView.separated(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
-      itemCount: conversations.length + 1,
-      separatorBuilder: (BuildContext context, int index) => const SizedBox(height: 8),
-      itemBuilder: (BuildContext context, int index) {
-        if (index == 0) {
-          return _PersistenceNotice(notPersisted: !_repository.isPersistent);
-        }
-        final G2dConversation conversation = conversations[index - 1];
-        return Card(
-          key: Key('conversation-${conversation.id}'),
-          child: ListTile(
-            leading: const Icon(Icons.chat_bubble_outline),
-            title: Text(conversation.title),
-            subtitle: _buildSubtitle(conversation),
-            onTap: () => unawaited(_openConversation(conversation.id)),
-            trailing: PopupMenuButton<String>(
-              key: Key('conversation-menu-${conversation.id}'),
-              tooltip: 'Conversation actions',
-              onSelected: (String action) {
-                if (action == 'rename') {
-                  unawaited(_renameConversation(conversation));
-                } else if (action == 'delete') {
-                  unawaited(_deleteConversation(conversation));
-                }
-              },
-              itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
-                const PopupMenuItem<String>(
-                  value: 'rename',
-                  child: Text('Rename'),
-                ),
-                const PopupMenuItem<String>(
-                  value: 'delete',
-                  child: Text('Delete'),
-                ),
-              ],
+    final List<G2dConversation> visible = _visibleConversations(conversations);
+    return Column(
+      children: <Widget>[
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+          child: TextField(
+            key: const Key('conversation-search'),
+            controller: _searchController,
+            onChanged: _onQueryChanged,
+            textInputAction: TextInputAction.search,
+            decoration: InputDecoration(
+              hintText: 'Search conversations and messages',
+              isDense: true,
+              prefixIcon: const Icon(Icons.search),
+              suffixIcon: _query.isEmpty
+                  ? null
+                  : IconButton(
+                      key: const Key('conversation-search-clear'),
+                      icon: const Icon(Icons.close),
+                      onPressed: _clearSearch,
+                    ),
+              border: const OutlineInputBorder(),
             ),
           ),
-        );
-      },
+        ),
+        if (_query.trim().isNotEmpty && visible.isEmpty)
+          Expanded(
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Text(
+                  'No conversations match "${_query.trim()}".',
+                  key: const Key('conversation-search-empty'),
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            ),
+          )
+        else
+          Expanded(
+            child: ListView.separated(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+              itemCount: visible.length + 1,
+              separatorBuilder: (BuildContext context, int index) => const SizedBox(height: 8),
+              itemBuilder: (BuildContext context, int index) {
+                if (index == 0) {
+                  return _PersistenceNotice(notPersisted: !_repository.isPersistent);
+                }
+                final G2dConversation conversation = visible[index - 1];
+                return Card(
+                  key: Key('conversation-${conversation.id}'),
+                  child: ListTile(
+                    leading: const Icon(Icons.chat_bubble_outline),
+                    title: Text(conversation.title),
+                    subtitle: _buildSubtitle(conversation),
+                    onTap: () => unawaited(_openConversation(conversation.id)),
+                    trailing: PopupMenuButton<String>(
+                      key: Key('conversation-menu-${conversation.id}'),
+                      tooltip: 'Conversation actions',
+                      onSelected: (String action) {
+                        if (action == 'rename') {
+                          unawaited(_renameConversation(conversation));
+                        } else if (action == 'delete') {
+                          unawaited(_deleteConversation(conversation));
+                        }
+                      },
+                      itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
+                        const PopupMenuItem<String>(
+                          value: 'rename',
+                          child: Text('Rename'),
+                        ),
+                        const PopupMenuItem<String>(
+                          value: 'delete',
+                          child: Text('Delete'),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+      ],
     );
   }
 

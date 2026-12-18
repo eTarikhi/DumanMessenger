@@ -261,6 +261,96 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  // --- search ---------------------------------------------------------------
+
+  test('conversationIdsMatching is case-insensitive, trims, and empty matches none',
+      () async {
+    final r = repo(<G2dMessage>[
+      message('m1', 'a', 'Hello World', 100),
+      message('m2', 'b', 'goodbye', 200),
+    ]);
+    expect(await r.conversationIdsMatching('WORLD'), <String>{'a'});
+    expect(await r.conversationIdsMatching('  bye  '), <String>{'b'});
+    expect(await r.conversationIdsMatching(''), isEmpty);
+    expect(await r.conversationIdsMatching('   '), isEmpty);
+  });
+
+  test('conversationIdsMatching returns every conversation with a match',
+      () async {
+    final r = repo(<G2dMessage>[
+      message('m1', 'a', 'apple pie', 100),
+      message('m2', 'b', 'banana', 200),
+      message('m3', 'a', 'pineapple', 300),
+    ]);
+    expect(await r.conversationIdsMatching('apple'), <String>{'a'});
+  });
+
+  testWidgets('search filters conversations by title', (WidgetTester tester) async {
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[
+        conversation('a', 'Alpha'),
+        conversation('b', 'Beta'),
+      ],
+      messages: <G2dMessage>[],
+    );
+    await tester.enterText(
+        find.byKey(const Key('conversation-search')), 'bet');
+    await tester.pumpAndSettle();
+    expect(find.text('Beta'), findsOneWidget);
+    expect(find.text('Alpha'), findsNothing);
+  });
+
+  testWidgets('search filters by stored message body', (WidgetTester tester) async {
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[
+        conversation('a', 'Alpha'),
+        conversation('b', 'Beta'),
+      ],
+      messages: <G2dMessage>[message('m1', 'a', 'secret token xyz', 100)],
+    );
+    await tester.enterText(
+        find.byKey(const Key('conversation-search')), 'token');
+    await tester.pumpAndSettle();
+    expect(find.text('Alpha'), findsOneWidget);
+    expect(find.text('Beta'), findsNothing);
+  });
+
+  testWidgets('a search with no match shows an empty note', (WidgetTester tester) async {
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[conversation('a', 'Alpha')],
+      messages: <G2dMessage>[],
+    );
+    await tester.enterText(
+        find.byKey(const Key('conversation-search')), 'zzz');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('conversation-search-empty')), findsOneWidget);
+    expect(find.text('Alpha'), findsNothing);
+  });
+
+  testWidgets('clearing the search restores all conversations',
+      (WidgetTester tester) async {
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[
+        conversation('a', 'Alpha'),
+        conversation('b', 'Beta'),
+      ],
+      messages: <G2dMessage>[],
+    );
+    await tester.enterText(
+        find.byKey(const Key('conversation-search')), 'bet');
+    await tester.pumpAndSettle();
+    expect(find.text('Alpha'), findsNothing);
+
+    await tester.tap(find.byKey(const Key('conversation-search-clear')));
+    await tester.pumpAndSettle();
+    expect(find.text('Alpha'), findsOneWidget);
+    expect(find.text('Beta'), findsOneWidget);
+  });
+
   // --- detail screen honesty --------------------------------------------------
 
   testWidgets('detail screen with a transport wired does not claim "never sent"',
