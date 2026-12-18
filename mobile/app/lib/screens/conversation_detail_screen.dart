@@ -62,6 +62,18 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
   final ScrollController _scrollController = ScrollController();
   bool _firstLayoutDone = false;
 
+  /// Ids already rendered, so a genuine new arrival can be told apart from a delivery-state
+  /// refresh of the same messages. Seeded without counting on the very first load.
+  final Set<String> _seenMessageIds = <String>{};
+
+  /// New messages that arrived while the user was scrolled up reading history; surfaced as a
+  /// "new messages" pill and cleared when the user returns to the bottom.
+  int _newMessageCount = 0;
+
+  /// Set by a user-initiated send/save/retry so that action always follows to the newest
+  /// message and is never counted as an "arrival while reading".
+  bool _followRequested = false;
+
   bool get _isNearBottom {
     if (!_scrollController.hasClients) {
       return true;
@@ -70,12 +82,27 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
     return position.pixels >= position.maxScrollExtent - 120;
   }
 
-  void _scrollToBottom({required bool force}) {
-    if (!_scrollController.hasClients) {
+  void _jumpToBottom() {
+    if (_scrollController.hasClients) {
+      _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+    }
+  }
+
+  // Returning to the bottom by scrolling dismisses the new-messages pill.
+  void _onScroll() {
+    if (_newMessageCount == 0) {
       return;
     }
-    if (force || _isNearBottom) {
-      _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+    if (_isNearBottom && mounted) {
+      setState(() => _newMessageCount = 0);
+    }
+  }
+
+  // Tapping the pill jumps to the newest message and clears the count.
+  void _showLatest() {
+    _jumpToBottom();
+    if (_newMessageCount != 0 && mounted) {
+      setState(() => _newMessageCount = 0);
     }
   }
 
@@ -83,12 +110,14 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
   void initState() {
     super.initState();
     widget.delivery?.addListener(_onDeliveryChanged);
+    _scrollController.addListener(_onScroll);
     unawaited(_load());
   }
 
   @override
   void dispose() {
     widget.delivery?.removeListener(_onDeliveryChanged);
+    _scrollController.removeListener(_onScroll);
     _composer.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -121,16 +150,38 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
       if (!mounted) {
         return;
       }
+      // Decide arrival handling from the position *before* the new content is laid out, so a
+      // user who was following the bottom keeps following, and one reading history is not yanked.
+      final bool wasAtBottom =
+          !_firstLayoutDone || _followRequested || _isNearBottom;
+      final Set<String> incoming =
+          messages.map((G2dMessage m) => m.id).toSet();
+      // A delivery-state refresh changes content but not ids, so it is never counted; the
+      // initial load seeds the set without counting; only a genuinely new id while scrolled
+      // up raises the indicator.
+      final int arrivedWhileReading = _firstLayoutDone && !wasAtBottom
+          ? incoming.difference(_seenMessageIds).length
+          : 0;
+      _seenMessageIds
+        ..clear()
+        ..addAll(incoming);
+      _followRequested = false;
+
       setState(() {
         _conversation = conversation;
         _messages = messages;
         _loadError = null;
+        if (arrivedWhileReading > 0) {
+          _newMessageCount += arrivedWhileReading;
+        }
       });
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) {
           return;
         }
-        _scrollToBottom(force: !_firstLayoutDone);
+        if (wasAtBottom) {
+          _jumpToBottom();
+        }
         _firstLayoutDone = true;
       });
     } catch (error) {
@@ -159,6 +210,7 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
         body: _composer.text,
       );
       _composer.clear();
+      _followRequested = true;
       await _load();
       message = saved.localStatus == G2dMessageLocalStatus.storedLocally
           ? 'Saved on this device.'
@@ -191,6 +243,7 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
     try {
       await delivery.send(_composer.text);
       _composer.clear();
+      _followRequested = true;
       await _load();
       message = 'Saved on this device and handed to the transport (unverified).';
     } on G2dMessageException catch (error) {
@@ -215,6 +268,7 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
     String outcome;
     try {
       await delivery.retry(message.id);
+      _followRequested = true;
       await _load();
       outcome = 'Re-queued for the transport (unverified).';
     } on G2dMessageException catch (error) {
@@ -319,27 +373,46 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
     if (_messages!.isEmpty) {
       return _EmptyMessages(hasTransport: widget.delivery != null);
     }
-    return ListView.builder(
-      controller: _scrollController,
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-      itemCount: _messages!.length,
-      itemBuilder: (BuildContext context, int index) {
-        final G2dMessage message = _messages![index];
-        return _MessageTile(
-          message: message,
-          onDelete: _busy
-              ? null
-              : () => unawaited(_deleteMessage(message)),
-          // A failed message is the only one that can be retried, and only when a transport
-          // is wired. The retry re-uses [G2dMessageDelivery.retry], which re-sends the SAME
-          // logical id; it is bounded and never claims a secure delivery.
-          onRetry: (widget.delivery != null &&
-                  !_busy &&
-                  message.deliveryStatus == G2dDeliveryStatus.failed)
-              ? () => unawaited(_retryMessage(message))
-              : null,
-        );
-      },
+    return Stack(
+      children: <Widget>[
+        ListView.builder(
+          controller: _scrollController,
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+          itemCount: _messages!.length,
+          itemBuilder: (BuildContext context, int index) {
+            final G2dMessage message = _messages![index];
+            return _MessageTile(
+              message: message,
+              onDelete: _busy
+                  ? null
+                  : () => unawaited(_deleteMessage(message)),
+              // A failed message is the only one that can be retried, and only when a transport
+              // is wired. The retry re-uses [G2cMessageDelivery.retry], which re-sends the SAME
+              // logical id; it is bounded and never claims a secure delivery.
+              onRetry: (widget.delivery != null &&
+                      !_busy &&
+                      message.deliveryStatus == G2dDeliveryStatus.failed)
+                  ? () => unawaited(_retryMessage(message))
+                  : null,
+            );
+          },
+        ),
+        // A pill appears only when new messages arrived while the user was reading history.
+        // It never claims delivery/authentication; it just offers a jump to the newest message.
+        if (_newMessageCount > 0)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 10,
+            child: Center(
+              child: _NewMessagesPill(
+                key: const Key('new-messages-indicator'),
+                count: _newMessageCount,
+                onTap: _showLatest,
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -600,5 +673,52 @@ class _MessageTile extends StatelessWidget {
         '${when.day.toString().padLeft(2, '0')} '
         '${when.hour.toString().padLeft(2, '0')}:'
         '${when.minute.toString().padLeft(2, '0')}';
+  }
+}
+
+/// A small floating pill offering a jump to the newest message. Its wording counts on-device
+/// arrivals only and makes no delivery, authentication, or encryption claim.
+class _NewMessagesPill extends StatelessWidget {
+  const _NewMessagesPill({
+    super.key,
+    required this.count,
+    required this.onTap,
+  });
+
+  final int count;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    return Material(
+      color: colors.primaryContainer,
+      borderRadius: BorderRadius.circular(24),
+      elevation: 2,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(24),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                Icons.keyboard_arrow_down,
+                size: 18,
+                color: colors.onPrimaryContainer,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                count == 1 ? '1 new message' : '$count new messages',
+                style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                      color: colors.onPrimaryContainer,
+                    ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }

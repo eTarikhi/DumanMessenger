@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:duman_messenger/app_routes.dart';
 import 'package:duman_messenger/conversations/conversation.dart';
 import 'package:duman_messenger/conversations/conversation_repository.dart';
+import 'package:duman_messenger/messages/g2d_message_envelope.dart';
 import 'package:duman_messenger/messages/message.dart';
 import 'package:duman_messenger/messages/message_repository.dart';
 import 'package:duman_messenger/messages/message_store.dart';
@@ -559,6 +561,84 @@ void main() {
     expect(find.text('body 0'), findsNothing);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('new inbound while reading history shows a pill without jumping',
+      (WidgetTester tester) async {
+    final msgs = <G2dMessage>[
+      for (var i = 0; i < 30; i++) message('m$i', 'a', 'body $i', 1000 + i),
+    ];
+    final repository = repo(msgs);
+    final transport = _StreamTransport();
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: transport,
+      conversationId: 'a',
+    );
+    delivery.start();
+    addTearDown(() async {
+      await transport.close();
+      delivery.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repository,
+          delivery: delivery,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Opens at the newest message; the initial load never raises the pill.
+    expect(find.byKey(const Key('new-messages-indicator')), findsNothing);
+    expect(find.text('body 29'), findsOneWidget);
+
+    // Scroll up into history, so the user is no longer following the bottom.
+    await tester.drag(find.byType(ListView), const Offset(0, 2000));
+    await tester.pumpAndSettle();
+    expect(find.text('body 29'), findsNothing);
+
+    // A duplicate of an already-seen message (same id) arrives: this is a delivery/ack-style
+    // refresh, not a new message, so it must NOT raise the pill.
+    transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'm5',
+        conversationId: 'a',
+        body: 'body 5',
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('new-messages-indicator')), findsNothing);
+
+    // A genuinely new message arrives while the user is reading history.
+    transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'in1',
+        conversationId: 'a',
+        body: 'arrived while reading',
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // The pill appears with a count and the view is NOT yanked to the new message.
+    expect(find.byKey(const Key('new-messages-indicator')), findsOneWidget);
+    expect(find.text('1 new message'), findsOneWidget);
+    expect(find.text('arrived while reading'), findsNothing);
+
+    // Tapping the pill jumps to the newest message and clears the count.
+    await tester.tap(find.byKey(const Key('new-messages-indicator')));
+    await tester.pumpAndSettle();
+    expect(find.text('arrived while reading'), findsOneWidget);
+    expect(find.byKey(const Key('new-messages-indicator')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {
@@ -610,6 +690,32 @@ class _FakeTransport implements G2dMessageTransport {
 
   @override
   Stream<Uint8List> get inboundEnvelopes => const Stream<Uint8List>.empty();
+
+  @override
+  Stream<bool> get linkUp => const Stream<bool>.empty();
+}
+
+/// A transport whose inbound stream the test can push real encoded envelopes into, so the
+/// delivery service's full receive → persist → notify path runs against the detail screen.
+class _StreamTransport implements G2dMessageTransport {
+  _StreamTransport();
+
+  final StreamController<Uint8List> _inbound =
+      StreamController<Uint8List>.broadcast();
+
+  void emitInbound(Uint8List envelope) => _inbound.add(envelope);
+
+  Future<void> close() => _inbound.close();
+
+  @override
+  bool get isReady => true;
+
+  @override
+  Future<G2dSendResult> send(Uint8List envelope) async =>
+      G2dSendResult.accepted;
+
+  @override
+  Stream<Uint8List> get inboundEnvelopes => _inbound.stream;
 
   @override
   Stream<bool> get linkUp => const Stream<bool>.empty();
