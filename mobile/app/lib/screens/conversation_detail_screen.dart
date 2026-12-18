@@ -646,6 +646,20 @@ class _MessageTile extends StatelessWidget {
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
+                // Direction is conveyed by an icon AND a semantic label, so it is not
+                // communicated by position or colour alone. The model's [incoming] flag is the
+                // sole source; this is a received-from-peer vs composed-here distinction, not a
+                // trust or delivery claim.
+                Semantics(
+                  key: Key('message-direction-${message.id}'),
+                  label: message.incoming ? 'Received message' : 'Sent message',
+                  child: Icon(
+                    message.incoming ? Icons.call_received : Icons.call_made,
+                    size: 16,
+                    color: Theme.of(context).colorScheme.outline,
+                  ),
+                ),
+                const SizedBox(width: 6),
                 Expanded(child: Text(message.body)),
                 IconButton(
                   key: Key('message-copy-${message.id}'),
@@ -727,31 +741,37 @@ class _NewMessagesPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ColorScheme colors = Theme.of(context).colorScheme;
-    return Material(
-      color: colors.primaryContainer,
-      borderRadius: BorderRadius.circular(24),
-      elevation: 2,
-      child: InkWell(
-        onTap: onTap,
+    return Semantics(
+      // Expose it as a single actionable control that states how many new messages there are
+      // and what it does, so screen-reader users are not left with a non-interactive label.
+      button: true,
+      label: count == 1 ? 'Jump to 1 new message' : 'Jump to $count new messages',
+      child: Material(
+        color: colors.primaryContainer,
         borderRadius: BorderRadius.circular(24),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(
-                Icons.keyboard_arrow_down,
-                size: 18,
-                color: colors.onPrimaryContainer,
-              ),
-              const SizedBox(width: 6),
-              Text(
-                count == 1 ? '1 new message' : '$count new messages',
-                style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                      color: colors.onPrimaryContainer,
-                    ),
-              ),
-            ],
+        elevation: 2,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(24),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(
+                  Icons.keyboard_arrow_down,
+                  size: 18,
+                  color: colors.onPrimaryContainer,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  count == 1 ? '1 new message' : '$count new messages',
+                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                        color: colors.onPrimaryContainer,
+                      ),
+                ),
+              ],
+            ),
           ),
         ),
       ),

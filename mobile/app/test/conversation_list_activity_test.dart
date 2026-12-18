@@ -818,6 +818,93 @@ void main() {
     expect(row.data, isNot(contains(now.year.toString())));
   });
 
+  // --- accessibility semantics (STEP 12) -------------------------------------
+
+  bool semanticsMatches(Widget w, {String? label, bool? button}) {
+    if (w is! Semantics) return false;
+    if (label != null && w.properties.label != label) return false;
+    if (button != null && w.properties.button != button) return false;
+    return true;
+  }
+
+  testWidgets('incoming and outgoing messages expose distinct direction semantics',
+      (WidgetTester tester) async {
+    final repository = repo(<G2dMessage>[
+      message('out1', 'a', 'mine', 1000),
+      message('in1', 'a', 'theirs', 2000, incoming: true),
+    ]);
+    await pumpDetailOnly(tester, repository);
+    expect(
+      find.byWidgetPredicate((Widget w) => semanticsMatches(w, label: 'Sent message')),
+      findsOneWidget,
+    );
+    expect(
+      find.byWidgetPredicate(
+          (Widget w) => semanticsMatches(w, label: 'Received message')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('copy and delete expose distinct action labels', (WidgetTester tester) async {
+    final repository = repo(<G2dMessage>[message('m1', 'a', 'body', 1000)]);
+    await pumpDetailOnly(tester, repository);
+    expect(find.byTooltip('Copy message'), findsOneWidget);
+    expect(find.byTooltip('Delete message'), findsOneWidget);
+  });
+
+  testWidgets('the new-message pill is an actionable button announcing its count',
+      (WidgetTester tester) async {
+    final repository = repo(<G2dMessage>[
+      for (var i = 0; i < 30; i++) message('m$i', 'a', 'body $i', 1000 + i),
+    ]);
+    final transport = _StreamTransport();
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: transport,
+      conversationId: 'a',
+    );
+    delivery.start();
+    addTearDown(() async {
+      await transport.close();
+      delivery.dispose();
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repository,
+          delivery: delivery,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView), const Offset(0, 2000));
+    await tester.pumpAndSettle();
+    transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'in1',
+        conversationId: 'a',
+        body: 'a new arrival',
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('new-messages-indicator')), findsOneWidget);
+    expect(
+      find.byWidgetPredicate((Widget w) => semanticsMatches(
+            w,
+            label: 'Jump to 1 new message',
+            button: true,
+          )),
+      findsOneWidget,
+    );
+  });
+
   // --- detail screen honesty --------------------------------------------------
 
   testWidgets('detail screen with a transport wired does not claim "never sent"',
