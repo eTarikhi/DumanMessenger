@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:duman_messenger/app_routes.dart';
 import 'package:duman_messenger/conversations/conversation.dart';
@@ -13,6 +12,7 @@ import 'package:duman_messenger/messaging/g2d_message_transport.dart';
 import 'package:duman_messenger/screens/conversation_detail_screen.dart';
 import 'package:duman_messenger/screens/conversation_list_screen.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// The conversation list as an inbox: per-conversation stored activity from the message
@@ -589,6 +589,94 @@ void main() {
     expect(remaining.single.id, 'm1');
     expect(tester.takeException(), isNull);
   });
+
+  // --- copy to clipboard (STEP 7) --------------------------------------------
+
+  Future<void> pumpDetailOnly(
+    WidgetTester tester,
+    G2dMessageRepository repository,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repository,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  // Installs a clipboard mock and returns a getter for the last text copied. Without a mock
+  // handler, Clipboard.setData/getData never resolve in flutter_test.
+  String Function() mockClipboard(WidgetTester tester) {
+    String last = '';
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (MethodCall call) async {
+        if (call.method == 'Clipboard.setData') {
+          last =
+              ((call.arguments as Map<Object?, Object?>)['text'] ?? '') as String;
+        }
+        return null;
+      },
+    );
+    return () => last;
+  }
+
+  testWidgets('a Copy action is available for both incoming and outgoing messages',
+      (WidgetTester tester) async {
+    final repository = repo(<G2dMessage>[
+      message('out1', 'a', 'mine', 1000),
+      message('in1', 'a', 'theirs', 2000, incoming: true),
+    ]);
+    await pumpDetailOnly(tester, repository);
+    expect(find.byKey(const Key('message-copy-out1')), findsOneWidget);
+    expect(find.byKey(const Key('message-copy-in1')), findsOneWidget);
+  });
+
+  testWidgets('copying puts the exact body on the clipboard and confirms',
+      (WidgetTester tester) async {
+    final copied = mockClipboard(tester);
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'سلام 🌟 line1\nline2', 1000),
+    ]);
+    await pumpDetailOnly(tester, repository);
+
+    await tester.tap(find.byKey(const Key('message-copy-m1')));
+    await tester.pumpAndSettle();
+
+    expect(copied(), 'سلام 🌟 line1\nline2'); // Unicode + emoji + multiline preserved
+    expect(find.text('Message copied'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('copying does not delete the message or change its delivery status',
+      (WidgetTester tester) async {
+    final copied = mockClipboard(tester);
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'keep me', 1000,
+          delivery: G2dDeliveryStatus.transportAccepted),
+    ]);
+    await pumpDetailOnly(tester, repository);
+
+    await tester.tap(find.byKey(const Key('message-copy-m1')));
+    await tester.pumpAndSettle();
+
+    expect(copied(), 'keep me');
+    expect(find.text('keep me'), findsOneWidget); // still shown
+    final after = await repository.listFor('a');
+    expect(after, hasLength(1));
+    expect(after.single.deliveryStatus, G2dDeliveryStatus.transportAccepted);
+    expect(tester.takeException(), isNull);
+  });
+
+  // --- detail screen honesty --------------------------------------------------
 
   testWidgets('detail screen with a transport wired does not claim "never sent"',
       (WidgetTester tester) async {

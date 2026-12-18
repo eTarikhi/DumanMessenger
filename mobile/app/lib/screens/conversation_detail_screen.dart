@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../conversations/conversation.dart';
 import '../conversations/conversation_repository.dart';
@@ -287,6 +288,23 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(outcome)));
   }
 
+  /// Copies the full stored body of [message] to the device clipboard and confirms briefly.
+  /// It reads only the message body — never an id, envelope, delivery state or metadata — and
+  /// changes nothing about the stored message. The clipboard itself is owned by the operating
+  /// system; this makes no claim about secure handling or automatic erasure.
+  Future<void> _copyMessage(G2dMessage message) async {
+    await Clipboard.setData(ClipboardData(text: message.body));
+    if (!mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Message copied'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+  }
+
   Future<void> _deleteMessage(G2dMessage message) async {
     final bool? confirmed = await showDialog<bool>(
       context: context,
@@ -391,6 +409,7 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
             final G2dMessage message = _messages![index];
             return _MessageTile(
               message: message,
+              onCopy: () => unawaited(_copyMessage(message)),
               onDelete: _busy
                   ? null
                   : () => unawaited(_deleteMessage(message)),
@@ -594,9 +613,18 @@ class _MissingConversation extends StatelessWidget {
 }
 
 class _MessageTile extends StatelessWidget {
-  const _MessageTile({required this.message, this.onDelete, this.onRetry});
+  const _MessageTile({
+    required this.message,
+    this.onCopy,
+    this.onDelete,
+    this.onRetry,
+  });
 
   final G2dMessage message;
+
+  /// Copies the message body to the clipboard. Always available (copy is harmless and
+  /// independent of any in-flight operation), so it is never disabled by [_busy].
+  final VoidCallback? onCopy;
 
   /// Null while an operation is running, so a second delete cannot be queued.
   final VoidCallback? onDelete;
@@ -618,6 +646,12 @@ class _MessageTile extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
                 Expanded(child: Text(message.body)),
+                IconButton(
+                  key: Key('message-copy-${message.id}'),
+                  tooltip: 'Copy message',
+                  onPressed: onCopy,
+                  icon: const Icon(Icons.copy, size: 18),
+                ),
                 IconButton(
                   key: Key('message-delete-${message.id}'),
                   tooltip: 'Delete message',
