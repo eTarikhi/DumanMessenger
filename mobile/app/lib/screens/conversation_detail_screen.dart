@@ -184,6 +184,11 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
         }
         _firstLayoutDone = true;
       });
+      // Only a user who is actually at the bottom has seen the newest message; mark read to
+      // it. A user scrolled up is not marked, so newer arrivals correctly stay unread.
+      if (wasAtBottom && messages.isNotEmpty) {
+        await conversations.markRead(id, messages.last.createdAtMillis);
+      }
     } catch (error) {
       if (!mounted) {
         return;

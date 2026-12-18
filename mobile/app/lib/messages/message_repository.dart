@@ -33,7 +33,11 @@ enum G2dReceiveOutcome {
 /// [G2dMessage.deliveryStatus], and a caller that shows a status hint must read that field and
 /// describe it honestly. A count of zero is a real answer, not an error.
 class G2dConversationActivity {
-  const G2dConversationActivity({required this.count, this.last});
+  const G2dConversationActivity({
+    required this.count,
+    this.last,
+    this.unread = 0,
+  });
 
   /// Number of messages stored for the conversation on this device.
   final int count;
@@ -41,7 +45,15 @@ class G2dConversationActivity {
   /// The most recently created stored message, or `null` when there are none.
   final G2dMessage? last;
 
+  /// Number of incoming messages created after the conversation's read watermark. Outgoing
+  /// messages, delivery/ACK updates and pre-existing records never contribute; a duplicate
+  /// inbound is a single stored row, so it is counted at most once. This is a purely local
+  /// UI signal — it is not a read receipt and nothing about it leaves the device.
+  final int unread;
+
   bool get isEmpty => count == 0 || last == null;
+
+  bool get hasUnread => unread > 0;
 
   static const G2dConversationActivity none =
       G2dConversationActivity(count: 0, last: null);
@@ -87,8 +99,9 @@ class G2dMessageRepository {
   /// which is what the list shows as the preview. This is a read: it writes nothing and makes
   /// no claim about any message leaving the device.
   Future<Map<String, G2dConversationActivity>> activityFor(
-    Iterable<String> conversationIds,
-  ) async {
+    Iterable<String> conversationIds, {
+    Map<String, int> lastReadMillis = const <String, int>{},
+  }) async {
     final Set<String> requested = conversationIds.toSet();
     final Map<String, G2dConversationActivity> result =
         <String, G2dConversationActivity>{
@@ -104,9 +117,13 @@ class G2dMessageRepository {
       }
       final G2dConversationActivity current =
           result[message.conversationId]!;
+      final int watermark = lastReadMillis[message.conversationId] ?? 0;
+      final bool unreadNow =
+          message.incoming && message.createdAtMillis > watermark;
       result[message.conversationId] = G2dConversationActivity(
         count: current.count + 1,
         last: _moreRecent(message, current.last),
+        unread: current.unread + (unreadNow ? 1 : 0),
       );
     }
     return result;

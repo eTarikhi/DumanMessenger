@@ -205,6 +205,8 @@ class G2dMessageDelivery extends ChangeNotifier {
       body: envelope.body!,
       createdAtMillis: _nowMillis(),
       localStatus: G2dMessageLocalStatus.storedLocally,
+      // Inbound from a peer application: the only messages that can be "unread".
+      incoming: true,
     );
     final G2dReceiveOutcome outcome;
     try {

@@ -79,6 +79,10 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
         try {
           activity = await messages.activityFor(
             loaded.map((G2dConversation conversation) => conversation.id),
+            lastReadMillis: <String, int>{
+              for (final G2dConversation conversation in loaded)
+                conversation.id: conversation.lastReadMillis,
+            },
           );
         } catch (_) {
           // A failed activity read must not blank the conversation list: the threads are
@@ -465,7 +469,15 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
                   key: Key('conversation-${conversation.id}'),
                   child: ListTile(
                     leading: const Icon(Icons.chat_bubble_outline),
-                    title: Text(conversation.title),
+                    title: Text(
+                      conversation.title,
+                      key: Key('conversation-title-${conversation.id}'),
+                      // A thread with unread incoming messages reads as bold, like a
+                      // messenger. This is a local signal only, never a delivery claim.
+                      style: (_activity?[conversation.id]?.unread ?? 0) > 0
+                          ? const TextStyle(fontWeight: FontWeight.bold)
+                          : null,
+                    ),
                     subtitle: _buildSubtitle(conversation),
                     onTap: () => unawaited(_openConversation(conversation.id)),
                     trailing: PopupMenuButton<String>(
@@ -529,6 +541,13 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
               key: Key('conversation-time-${conversation.id}'),
               style: Theme.of(context).textTheme.bodySmall,
             ),
+            if (activity.unread > 0) ...<Widget>[
+              const SizedBox(width: 8),
+              _UnreadBadge(
+                key: Key('conversation-unread-${conversation.id}'),
+                count: activity.unread,
+              ),
+            ],
             if (notDelivered) ...<Widget>[
               const SizedBox(width: 8),
               Icon(
@@ -574,6 +593,34 @@ String _formatTimestamp(int millis) {
   String two(int value) => value.toString().padLeft(2, '0');
   return '${time.year}-${two(time.month)}-${two(time.day)} '
       '${two(time.hour)}:${two(time.minute)}';
+}
+
+/// A small, unobtrusive pill showing how many incoming messages on this device are unread.
+/// It is a local UI signal only — it is not a read receipt and asserts nothing about delivery,
+/// authentication or encryption.
+class _UnreadBadge extends StatelessWidget {
+  const _UnreadBadge({super.key, required this.count});
+
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(
+        color: colors.primary,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Text(
+        count > 99 ? '99+' : '$count',
+        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              color: colors.onPrimary,
+              fontWeight: FontWeight.bold,
+            ),
+      ),
+    );
+  }
 }
 
 class _EmptyState extends StatelessWidget {

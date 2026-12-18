@@ -176,6 +176,32 @@ class G2dConversationRepository {
     });
   }
 
+  /// Advances a conversation's local read watermark to [atMillis] (never backwards, never
+  /// below creation), so its incoming messages up to that point are no longer unread.
+  ///
+  /// A missing conversation is a no-op — a read marker never resurrects a deleted thread.
+  /// The write is skipped entirely when it would not change the watermark, so a re-open or
+  /// a delivery refresh costs nothing. This is local UI state only: it is not a read receipt
+  /// and nothing is sent anywhere.
+  Future<void> markRead(String conversationId, int atMillis) {
+    return _serialize(() async {
+      final List<G2dConversation> existing =
+          List<G2dConversation>.of(await store.load());
+      final int index = existing.indexWhere(
+        (G2dConversation conversation) => conversation.id == conversationId,
+      );
+      if (index < 0) {
+        return;
+      }
+      final G2dConversation updated = existing[index].withLastRead(atMillis);
+      if (updated == existing[index]) {
+        return; // no watermark change: nothing to write
+      }
+      existing[index] = updated;
+      await store.save(existing);
+    });
+  }
+
   String _validTitle(String title) {
     final String trimmed = title.trim();
     if (trimmed.isEmpty) {

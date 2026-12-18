@@ -26,6 +26,7 @@ void main() {
     String body,
     int at, {
     G2dDeliveryStatus delivery = G2dDeliveryStatus.none,
+    bool incoming = false,
   }) =>
       G2dMessage(
         id: id,
@@ -34,17 +35,20 @@ void main() {
         createdAtMillis: at,
         localStatus: G2dMessageLocalStatus.storedLocally,
         deliveryStatus: delivery,
+        incoming: incoming,
       );
 
   G2dMessageRepository repo(List<G2dMessage> seeded) => G2dMessageRepository(
         store: G2dInMemoryMessageStore(initial: seeded),
       );
 
-  G2dConversation conversation(String id, String title) => G2dConversation(
+  G2dConversation conversation(String id, String title, {int? lastReadMillis}) =>
+      G2dConversation(
         id: id,
         title: title,
         createdAtMillis: 1000,
         lastActivityMillis: 1000,
+        lastReadMillis: lastReadMillis,
       );
 
   // --- repository.activityFor -------------------------------------------------
@@ -351,6 +355,135 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Alpha'), findsOneWidget);
     expect(find.text('Beta'), findsOneWidget);
+  });
+
+  // --- unread tracking --------------------------------------------------------
+
+  test('activityFor counts only incoming messages newer than the watermark', () async {
+    final r = repo(<G2dMessage>[
+      message('m1', 'a', 'outgoing', 1000), // outgoing → never unread
+      message('m2', 'a', 'old incoming', 1500, incoming: true), // <= watermark
+      message('m3', 'a', 'new incoming', 2500, incoming: true), // > watermark
+      message('m4', 'a', 'newer incoming', 3000, incoming: true), // > watermark
+    ]);
+    final result = await r.activityFor(<String>['a'], lastReadMillis: {'a': 2000});
+    expect(result['a']!.count, 4);
+    expect(result['a']!.unread, 2);
+    expect(result['a']!.hasUnread, isTrue);
+  });
+
+  test('activityFor with no watermark treats every incoming message as unread', () async {
+    final r = repo(<G2dMessage>[
+      message('m1', 'a', 'a', 1000, incoming: true),
+      message('m2', 'a', 'b', 2000, incoming: true),
+      message('m3', 'a', 'c', 3000), // outgoing
+    ]);
+    final result = await r.activityFor(<String>['a']);
+    expect(result['a']!.unread, 2);
+  });
+
+  test('a conversation record without a read field decodes as fully read (no migration)', () {
+    final map = <String, Object?>{
+      'version': 1,
+      'id': 'a',
+      'title': 'Alpha',
+      'createdAtMillis': 1000,
+      'lastActivityMillis': 1000,
+    };
+    final c = G2dConversation.fromMap(map);
+    expect(c.lastReadMillis, 1000); // defaults to last activity
+    expect(c.withLastRead(500), same(c)); // never moves backwards
+    expect(c.withLastRead(2000).lastReadMillis, 2000);
+  });
+
+  test('a message record without an incoming field decodes as outgoing', () {
+    final map = <String, Object?>{
+      'version': 1,
+      'id': 'm1',
+      'conversationId': 'a',
+      'body': 'hi',
+      'createdAtMillis': 1000,
+      'localStatus': 'stored_locally',
+    };
+    final m = G2dMessage.fromMap(map);
+    expect(m.incoming, isFalse);
+  });
+
+  testWidgets('a conversation with unread incoming shows a badge and a bold title',
+      (WidgetTester tester) async {
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[conversation('a', 'Alpha')],
+      messages: <G2dMessage>[
+        message('in1', 'a', 'hello there', 2000, incoming: true),
+        message('in2', 'a', 'and again', 3000, incoming: true),
+      ],
+    );
+    expect(find.byKey(const Key('conversation-unread-a')), findsOneWidget);
+    expect(find.text('2'), findsOneWidget);
+    // Bold title signals unread.
+    final Text title = tester.widget(find.byKey(const Key('conversation-title-a')));
+    expect((title.style?.fontWeight ?? FontWeight.normal) != FontWeight.normal, isTrue);
+  });
+
+  testWidgets('a fully-read conversation shows no unread badge',
+      (WidgetTester tester) async {
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[conversation('a', 'Alpha', lastReadMillis: 3000)],
+      messages: <G2dMessage>[
+        message('in1', 'a', 'hello there', 2000, incoming: true),
+      ],
+    );
+    expect(find.byKey(const Key('conversation-unread-a')), findsNothing);
+    final Text title = tester.widget(find.byKey(const Key('conversation-title-a')));
+    expect(title.style?.fontWeight, isNot(FontWeight.bold));
+  });
+
+  testWidgets('opening a conversation clears its unread badge on return',
+      (WidgetTester tester) async {
+    final convRepo = G2dConversationRepository(
+      store: G2dInMemoryConversationStore(
+        initial: <G2dConversation>[conversation('a', 'Alpha')],
+      ),
+    );
+    final msgRepo = repo(<G2dMessage>[
+      message('in1', 'a', 'hello there', 2000, incoming: true),
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        initialRoute: AppRoutes.conversations,
+        routes: <String, WidgetBuilder>{
+          AppRoutes.conversations: (_) => ConversationListScreen(
+                repository: convRepo,
+                messageRepository: msgRepo,
+              ),
+          AppRoutes.conversationDetail: (BuildContext context) {
+            final String id =
+                ModalRoute.of(context)!.settings.arguments! as String;
+            return ConversationDetailScreen(
+              conversationId: id,
+              conversationRepository: convRepo,
+              messageRepository: msgRepo,
+            );
+          },
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Unread before opening.
+    expect(find.byKey(const Key('conversation-unread-a')), findsOneWidget);
+
+    // Open the thread (marks its existing messages read), then go back.
+    await tester.tap(find.text('Alpha'));
+    await tester.pumpAndSettle();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    // Returning reflects the updated read state.
+    expect(find.byKey(const Key('conversation-unread-a')), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
   // --- detail screen honesty --------------------------------------------------

@@ -84,6 +84,7 @@ class G2dMessage {
     required this.createdAtMillis,
     required this.localStatus,
     this.deliveryStatus = G2dDeliveryStatus.none,
+    this.incoming = false,
   }) {
     if (id.isEmpty || id.length > maxIdLength || !_idPattern.hasMatch(id)) {
       throw const FormatException('A message id is a short lowercase identifier.');
@@ -128,6 +129,15 @@ class G2dMessage {
   /// status are the same logical message.
   final G2dDeliveryStatus deliveryStatus;
 
+  /// Whether this message arrived from a peer application (an inbound receive) rather
+  /// than being composed on this device. It is intrinsic to the message (a received
+  /// message does not become outgoing), and — like [deliveryStatus] — it is **not** part
+  /// of the logical identity, so it is excluded from [operator ==] and [hashCode] and a
+  /// retry/dedup that preserves id and content still matches. Absent in records written
+  /// before this field existed → `false`, so pre-existing messages are treated as
+  /// outgoing and never counted as unread incoming (no migration).
+  final bool incoming;
+
   G2dMessage withStatus(G2dMessageLocalStatus status) => G2dMessage(
         id: id,
         conversationId: conversationId,
@@ -135,6 +145,7 @@ class G2dMessage {
         createdAtMillis: createdAtMillis,
         localStatus: status,
         deliveryStatus: deliveryStatus,
+        incoming: incoming,
       );
 
   /// Returns a copy carrying [status] as its delivery lifecycle, preserving identity.
@@ -145,6 +156,7 @@ class G2dMessage {
         createdAtMillis: createdAtMillis,
         localStatus: localStatus,
         deliveryStatus: status,
+        incoming: incoming,
       );
 
   Map<String, Object?> toMap() => <String, Object?>{
@@ -157,6 +169,9 @@ class G2dMessage {
         // Always written; read back as [G2dDeliveryStatus.none] when absent so records
         // stored before this field existed decode unchanged (no migration).
         'deliveryStatus': deliveryStatus.wireName,
+        // Always written; read back as `false` when absent so records stored before this
+        // field existed decode unchanged (no migration) and are treated as outgoing.
+        'incoming': incoming,
       };
 
   factory G2dMessage.fromMap(Object? value) {
@@ -183,6 +198,8 @@ class G2dMessage {
       createdAtMillis: created,
       localStatus: G2dMessageLocalStatus.fromWire(value['localStatus']),
       deliveryStatus: G2dDeliveryStatus.fromWire(value['deliveryStatus']),
+      // Absent (records written before this field) → false → treated as outgoing.
+      incoming: value['incoming'] == true,
     );
   }
 

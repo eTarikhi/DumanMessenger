@@ -16,7 +16,8 @@ class G2dConversation {
     required this.title,
     required this.createdAtMillis,
     required this.lastActivityMillis,
-  }) {
+    int? lastReadMillis,
+  })  : lastReadMillis = lastReadMillis ?? lastActivityMillis {
     final String trimmed = title.trim();
     if (trimmed.isEmpty) {
       throw const FormatException('A conversation title must not be empty.');
@@ -44,6 +45,11 @@ class G2dConversation {
         'Conversation activity cannot precede its creation.',
       );
     }
+    if (this.lastReadMillis < createdAtMillis) {
+      throw const FormatException(
+        'A conversation cannot be read before it was created.',
+      );
+    }
   }
 
   /// Wire version of the serialized form.
@@ -65,6 +71,13 @@ class G2dConversation {
   /// Last time anything happened *locally*: creation today, nothing else yet.
   final int lastActivityMillis;
 
+  /// High-water mark for local reading: incoming messages created at or before this are
+  /// considered read; those after it are unread. It is a purely local UI/persistence
+  /// marker — NOT a read receipt, and it never leaves the device. Records written before
+  /// this field existed default it to [lastActivityMillis], so pre-existing conversations
+  /// show nothing unread (no migration).
+  final int lastReadMillis;
+
   /// A copy with a new title and a new activity time.
   ///
   /// The id and the creation time are immutable: a rename is not a new thread.
@@ -74,6 +87,7 @@ class G2dConversation {
         createdAtMillis: createdAtMillis,
         lastActivityMillis:
             atMillis < createdAtMillis ? createdAtMillis : atMillis,
+        lastReadMillis: lastReadMillis,
       );
 
   G2dConversation touched(int atMillis) => G2dConversation(
@@ -81,7 +95,25 @@ class G2dConversation {
         title: title,
         createdAtMillis: createdAtMillis,
         lastActivityMillis: atMillis < createdAtMillis ? createdAtMillis : atMillis,
+        lastReadMillis: lastReadMillis,
       );
+
+  /// A copy advancing the read watermark to [atMillis], never moving it backwards and never
+  /// below creation. Returns the same instance when nothing would change.
+  G2dConversation withLastRead(int atMillis) {
+    final int clamped =
+        atMillis < createdAtMillis ? createdAtMillis : atMillis;
+    if (clamped <= lastReadMillis) {
+      return this;
+    }
+    return G2dConversation(
+      id: id,
+      title: title,
+      createdAtMillis: createdAtMillis,
+      lastActivityMillis: lastActivityMillis,
+      lastReadMillis: clamped,
+    );
+  }
 
   Map<String, Object?> toMap() => <String, Object?>{
         'version': formatVersion,
@@ -89,6 +121,8 @@ class G2dConversation {
         'title': title,
         'createdAtMillis': createdAtMillis,
         'lastActivityMillis': lastActivityMillis,
+        // Always written; defaults to lastActivityMillis when absent (no migration).
+        'lastReadMillis': lastReadMillis,
       };
 
   factory G2dConversation.fromMap(Object? value) {
@@ -110,11 +144,14 @@ class G2dConversation {
     if (created is! int || activity is! int) {
       throw const FormatException('A conversation needs integer timestamps.');
     }
+    // Absent (records written before this field) → default to last activity → nothing unread.
+    final Object? lastRead = value['lastReadMillis'];
     return G2dConversation(
       id: id,
       title: title,
       createdAtMillis: created,
       lastActivityMillis: activity,
+      lastReadMillis: lastRead is int ? lastRead : activity,
     );
   }
 
@@ -124,10 +161,12 @@ class G2dConversation {
       other.id == id &&
       other.title == title &&
       other.createdAtMillis == createdAtMillis &&
-      other.lastActivityMillis == lastActivityMillis;
+      other.lastActivityMillis == lastActivityMillis &&
+      other.lastReadMillis == lastReadMillis;
 
   @override
-  int get hashCode => Object.hash(id, title, createdAtMillis, lastActivityMillis);
+  int get hashCode =>
+      Object.hash(id, title, createdAtMillis, lastActivityMillis, lastReadMillis);
 
   @override
   String toString() => 'G2dConversation($id)';
