@@ -1216,6 +1216,64 @@ void main() {
     expect(field.controller?.text, ' World'); // text typed during the write is preserved
   });
 
+  testWidgets('empty conversation detail does not overflow at 1x on a narrow phone',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repo(<G2dMessage>[]),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    // The empty state is actually visible and the body Column does not overflow (previously
+    // the local-only note and the message area split the free space equally, starving the
+    // empty state and overflowing it by ~28px).
+    expect(find.byKey(const Key('conversation-detail-empty')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'a very long unbroken message body at 3x does not overflow the detail screen',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    final long = 'a' * 800; // single unbroken token, forces wrapping
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (BuildContext context, Widget? child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: TextScaler.linear(3.0)),
+          child: child!,
+        ),
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repo(<G2dMessage>[message('mb', 'a', long, 1000)]),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    // The message renders and nothing overflows: the shrinkable note is weighted below the
+    // list so an extreme text scale cannot push the body Column past its bounds.
+    expect(find.byKey(const Key('message-mb')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
       'inbox survives 2x text scale on a narrow viewport with unread + failed last message',
       (WidgetTester tester) async {

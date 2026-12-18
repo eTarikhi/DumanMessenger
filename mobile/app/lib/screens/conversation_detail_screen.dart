@@ -396,14 +396,18 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
           builder: (BuildContext context, BoxConstraints constraints) => Column(
             children: <Widget>[
               Flexible(
-                // At large text scales the transport warning can grow taller than the space
-                // left beside the composer; let it scroll within its share instead of forcing
-                // the whole body Column to overflow. At normal sizes it is unchanged.
+                // The transport / local-only note is shrinkable (so an extreme text scale can
+                // never force the body Column to overflow) but weighted far below the message
+                // area. As equal-flex siblings of the Expanded list they previously split the
+                // free space 1:1, so the banner claimed ~half the height and the empty state
+                // overflowed by ~28px at 1x on 360x640. A 1:3 split keeps the note visible while
+                // leaving the message list enough room.
+                flex: 1,
                 child: SingleChildScrollView(
                   child: _LocalOnlyBanner(hasTransport: widget.delivery != null),
                 ),
               ),
-              Expanded(child: _buildBody(context)),
+              Expanded(flex: 3, child: _buildBody(context)),
               if (conversation != null)
                 ConstrainedBox(
                   constraints: BoxConstraints(maxHeight: constraints.maxHeight),
