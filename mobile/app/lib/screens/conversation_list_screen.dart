@@ -57,6 +57,12 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
   String _query = '';
   Set<String> _matchedIds = const <String>{};
 
+  /// Monotonic token identifying the latest body-match request. Each new search (and each
+  /// clear/empty) advances it; an in-flight [_refreshMatches] applies its result only if its
+  /// captured token is still current. This is what stops an *older* asynchronous match — even
+  /// for the *same* query string — from overwriting a newer result.
+  int _searchSeq = 0;
+
   @override
   void initState() {
     super.initState();
@@ -160,6 +166,7 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
     setState(() {
       _query = query;
       if (query.trim().isEmpty) {
+        _searchSeq++; // invalidate any in-flight body-match so it cannot repopulate results
         _matchedIds = const <String>{};
       }
     });
@@ -175,14 +182,15 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
     if (messages == null) {
       return;
     }
+    final int seq = ++_searchSeq; // this request is now the latest
     try {
       final Set<String> ids = await messages.conversationIdsMatching(query);
-      if (!mounted || _query != query) {
-        return; // stale response guard: only apply if the term is still what the user typed.
+      if (!mounted || seq != _searchSeq) {
+        return; // a newer search (or a clear) superseded this one — discard it
       }
       setState(() => _matchedIds = ids);
     } catch (_) {
-      if (!mounted || _query != query) {
+      if (!mounted || seq != _searchSeq) {
         return;
       }
       setState(() => _matchedIds = const <String>{});
@@ -193,6 +201,7 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
     _searchController.clear();
     setState(() {
       _query = '';
+      _searchSeq++; // invalidate any in-flight body-match
       _matchedIds = const <String>{};
     });
   }

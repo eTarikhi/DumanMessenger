@@ -357,6 +357,90 @@ void main() {
     expect(find.text('Beta'), findsOneWidget);
   });
 
+  testWidgets('search ignores a stale body-match completing after a newer query',
+      (WidgetTester tester) async {
+    final store = _RaceMessageStore();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationListScreen(
+          repository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[
+                conversation('c1', 'One'),
+                conversation('c2', 'Two'),
+              ],
+            ),
+          ),
+          messageRepository: G2dMessageRepository(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    store.gate = true;
+    await tester.enterText(
+        find.byKey(const Key('conversation-search')), 'one');
+    await tester.pump();
+    await tester.enterText(
+        find.byKey(const Key('conversation-search')), 'two');
+    await tester.pump();
+    expect(store.pending.length, 2);
+    // Newer 'two' resolves first -> matches c2.
+    store.pending[1].complete(<G2dMessage>[message('m2', 'c2', 'two', 1)]);
+    await tester.pumpAndSettle();
+    // Older 'one' resolves last -> must be ignored (newer query wins).
+    store.pending[0].complete(<G2dMessage>[message('m1', 'c1', 'one', 1)]);
+    await tester.pumpAndSettle();
+    expect(find.text('Two'), findsOneWidget);
+    expect(find.text('One'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'search ignores a stale same-query match completing after a newer one',
+      (WidgetTester tester) async {
+    final store = _RaceMessageStore();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationListScreen(
+          repository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[
+                conversation('c1', 'One'),
+                conversation('c2', 'Two'),
+              ],
+            ),
+          ),
+          messageRepository: G2dMessageRepository(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    store.gate = true;
+    // Type x, then xx, then back to x: two in-flight matches share the query string 'x'.
+    await tester.enterText(find.byKey(const Key('conversation-search')), 'x');
+    await tester.pump();
+    await tester.enterText(find.byKey(const Key('conversation-search')), 'xx');
+    await tester.pump();
+    await tester.enterText(find.byKey(const Key('conversation-search')), 'x');
+    await tester.pump();
+    expect(store.pending.length, 3);
+    // Newest 'x' op resolves: both conversations match.
+    store.pending[2].complete(<G2dMessage>[
+      message('m1', 'c1', 'x', 1),
+      message('m2', 'c2', 'x', 1),
+    ]);
+    await tester.pumpAndSettle();
+    store.pending[1].complete(<G2dMessage>[]); // 'xx' -> ignored
+    await tester.pumpAndSettle();
+    // Oldest 'x' op resolves LAST with only c1: a same-query stale result. It must not
+    // overwrite the newer result and drop 'Two'.
+    store.pending[0].complete(<G2dMessage>[message('m1', 'c1', 'x', 1)]);
+    await tester.pumpAndSettle();
+    expect(find.text('One'), findsOneWidget);
+    expect(find.text('Two'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   // --- unread tracking --------------------------------------------------------
 
   test('activityFor counts only incoming messages newer than the watermark', () async {
@@ -1539,6 +1623,37 @@ class _GatedMessageStore implements G2dMessageStore {
       await gate!.future;
     }
     _messages = <G2dMessage>[...messages];
+  }
+}
+
+/// A message store that can hold [load] calls pending on caller-controlled Completers, so a
+/// test can complete concurrent search reads in an arbitrary order and observe which result
+/// the UI keeps.
+class _RaceMessageStore implements G2dMessageStore {
+  List<G2dMessage> backing = <G2dMessage>[];
+  bool gate = false;
+  final List<Completer<List<G2dMessage>>> pending =
+      <Completer<List<G2dMessage>>>[];
+
+  @override
+  String get storeKind => 'race';
+
+  @override
+  bool get isPersistent => false;
+
+  @override
+  Future<List<G2dMessage>> load() async {
+    if (gate) {
+      final Completer<List<G2dMessage>> c = Completer<List<G2dMessage>>();
+      pending.add(c);
+      return c.future;
+    }
+    return List<G2dMessage>.unmodifiable(backing);
+  }
+
+  @override
+  Future<void> save(List<G2dMessage> messages) async {
+    backing = <G2dMessage>[...messages];
   }
 }
 
