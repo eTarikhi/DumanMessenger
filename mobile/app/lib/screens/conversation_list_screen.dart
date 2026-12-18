@@ -8,6 +8,7 @@ import '../conversations/conversation_repository.dart';
 import '../messages/message.dart';
 import '../messages/message_repository.dart';
 import '../widgets/foundation_notice.dart';
+import '../widgets/localized_timestamp.dart';
 
 /// The application's home surface: the user's own conversations.
 ///
@@ -535,11 +536,15 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
         const SizedBox(height: 2),
         Row(
           children: <Widget>[
-            Text(
-              '${activity.count} ${activity.count == 1 ? 'message' : 'messages'} '
-              '· ${_formatTimestamp(last.createdAtMillis)}',
-              key: Key('conversation-time-${conversation.id}'),
-              style: Theme.of(context).textTheme.bodySmall,
+            Expanded(
+              child: Text(
+                '${activity.count} ${activity.count == 1 ? 'message' : 'messages'} '
+                '· ${localizedCompactTimestamp(context, last.createdAtMillis)}',
+                key: Key('conversation-time-${conversation.id}'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
             ),
             if (activity.unread > 0) ...<Widget>[
               const SizedBox(width: 8),
@@ -583,16 +588,6 @@ String _previewText(String body, {int maxLength = 80}) {
     return singleLine;
   }
   return '${singleLine.substring(0, maxLength).trimRight()}…';
-}
-
-/// A stable, device-clock timestamp for the list row, formatted the same way the detail
-/// screen labels a message. It is the device's own time and can be wrong, which the detail
-/// screen already states; here it is only an ordering hint next to a preview.
-String _formatTimestamp(int millis) {
-  final DateTime time = DateTime.fromMillisecondsSinceEpoch(millis);
-  String two(int value) => value.toString().padLeft(2, '0');
-  return '${time.year}-${two(time.month)}-${two(time.day)} '
-      '${two(time.hour)}:${two(time.minute)}';
 }
 
 /// A small, unobtrusive pill showing how many incoming messages on this device are unread.

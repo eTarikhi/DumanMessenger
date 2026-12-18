@@ -8,6 +8,7 @@ import '../conversations/conversation_repository.dart';
 import '../messages/message.dart';
 import '../messages/message_repository.dart';
 import '../messaging/g2d_message_delivery.dart';
+import '../widgets/localized_timestamp.dart';
 // G2dMessageException is declared alongside the store contract; the composer
 // distinguishes an expected storage/validation failure from a programming error,
 // so the type has to be imported here rather than caught broadly.
@@ -693,7 +694,7 @@ class _MessageTile extends StatelessWidget {
   /// receipt. The timestamp is derived solely from [G2dMessage.createdAtMillis] — never from a
   /// delivery time, the current time, or a fabricated value.
   static String _deliveryLabel(BuildContext context, G2dMessage message) {
-    final String clock = _localizedTimestamp(context, message.createdAtMillis);
+    final String clock = localizedCompactTimestamp(context, message.createdAtMillis);
     return switch (message.deliveryStatus) {
       G2dDeliveryStatus.none => message.localStatus ==
               G2dMessageLocalStatus.storedLocally
@@ -708,25 +709,6 @@ class _MessageTile extends StatelessWidget {
       G2dDeliveryStatus.failed =>
         'Saved locally · not delivered (kept on this device) · $clock',
     };
-  }
-
-  /// A compact, localized timestamp from [createdAtMillis]: today's messages show only a
-  /// localized time (honouring the platform 12/24-hour preference); earlier messages show a
-  /// localized full date and time. Uses Flutter's built-in [MaterialLocalizations] so no extra
-  /// formatting dependency is needed. The model guarantees a positive timestamp, so no value is
-  /// fabricated and this never throws.
-  static String _localizedTimestamp(BuildContext context, int createdAtMillis) {
-    final DateTime when = DateTime.fromMillisecondsSinceEpoch(createdAtMillis);
-    final MaterialLocalizations localizations = MaterialLocalizations.of(context);
-    final bool use24Hour = MediaQuery.of(context).alwaysUse24HourFormat;
-    final String time = localizations.formatTimeOfDay(
-      TimeOfDay.fromDateTime(when),
-      alwaysUse24HourFormat: use24Hour,
-    );
-    final DateTime now = DateTime.now();
-    final bool isToday =
-        when.year == now.year && when.month == now.month && when.day == now.day;
-    return isToday ? time : '${localizations.formatFullDate(when)} · $time';
   }
 }
 

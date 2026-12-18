@@ -752,6 +752,72 @@ void main() {
     expect(find.textContaining('2020'), findsNWidgets(2));
   });
 
+  // --- inbox timestamp consistency (STEP 9) ----------------------------------
+
+  Future<void> pumpListWithTime(
+    WidgetTester tester, {
+    required List<G2dConversation> conversations,
+    required List<G2dMessage> messages,
+    bool use24 = false,
+  }) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (BuildContext context, Widget? child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(alwaysUse24HourFormat: use24),
+          child: child!,
+        ),
+        home: ConversationListScreen(
+          repository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(initial: conversations),
+          ),
+          messageRepository: repo(messages),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('inbox row shows a localized date and 24-hour time for an earlier message',
+      (WidgetTester tester) async {
+    final when = DateTime(2020, 1, 2, 15, 30);
+    await pumpListWithTime(
+      tester,
+      conversations: <G2dConversation>[conversation('a', 'Alpha')],
+      messages: <G2dMessage>[message('m1', 'a', 'body', when.millisecondsSinceEpoch)],
+      use24: true,
+    );
+    final row = tester.widget<Text>(find.byKey(const Key('conversation-time-a')));
+    expect(row.data, contains('2020')); // date shown for earlier
+    expect(row.data, contains('15:30')); // 24-hour time honoured
+  });
+
+  testWidgets('inbox row honours the 12-hour preference', (WidgetTester tester) async {
+    final when = DateTime(2020, 1, 2, 15, 30);
+    await pumpListWithTime(
+      tester,
+      conversations: <G2dConversation>[conversation('a', 'Alpha')],
+      messages: <G2dMessage>[message('m1', 'a', 'body', when.millisecondsSinceEpoch)],
+      use24: false,
+    );
+    final row = tester.widget<Text>(find.byKey(const Key('conversation-time-a')));
+    expect(row.data, contains('3:30'));
+    expect(row.data, contains('PM'));
+  });
+
+  testWidgets('inbox row shows time without a date for a today message',
+      (WidgetTester tester) async {
+    final now = DateTime.now();
+    await pumpListWithTime(
+      tester,
+      conversations: <G2dConversation>[conversation('a', 'Alpha')],
+      messages: <G2dMessage>[message('m1', 'a', 'body', now.millisecondsSinceEpoch)],
+      use24: true,
+    );
+    final row = tester.widget<Text>(find.byKey(const Key('conversation-time-a')));
+    expect(row.data, contains(':'));
+    expect(row.data, isNot(contains(now.year.toString())));
+  });
+
   // --- detail screen honesty --------------------------------------------------
 
   testWidgets('detail screen with a transport wired does not claim "never sent"',
