@@ -1932,6 +1932,136 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
+
+  // --- error recovery & feedback consistency (STEP 31) -----------------------
+
+  testWidgets('an initial load failure shows an honest error, not a stuck or blank screen',
+      (WidgetTester tester) async {
+    final store = _FailingLoadStore(<G2dMessage>[])..failLoad = true;
+    final repository = G2dMessageRepository(store: store);
+    await pumpDetailWithStore(tester, repository);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('conversation-detail-load-error')), findsOneWidget);
+    expect(find.textContaining('could not be read'), findsOneWidget);
+    expect(find.text('Loading messages…'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a reload failure after a good load keeps the loaded messages visible',
+      (WidgetTester tester) async {
+    // The screen reads a store that succeeds at first then fails on reload; the delivery uses a
+    // separate plain store so its own writes do not consume the failing screen reads. A failed
+    // refresh must NOT blank the already-loaded, still-valid content.
+    final store = _FailingLoadStore(<G2dMessage>[
+      message('m1', 'a', 'kept message', 1000),
+    ]);
+    final screenRepo = G2dMessageRepository(store: store);
+    final deliveryRepo = repo(<G2dMessage>[message('m1', 'a', 'kept message', 1000)]);
+    final transport = _StreamTransport();
+    final delivery = G2dMessageDelivery(
+      repository: deliveryRepo,
+      transport: transport,
+      conversationId: 'a',
+    );
+    delivery.start();
+    addTearDown(() async {
+      await transport.close();
+      delivery.dispose();
+    });
+    await pumpDetailWithStore(tester, screenRepo, delivery: delivery);
+    await tester.pumpAndSettle();
+    expect(find.text('kept message'), findsOneWidget); // initial load OK
+
+    store.failLoad = true; // subsequent screen reads now throw.
+    transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'inx',
+        conversationId: 'a',
+        body: 'fresh',
+      ),
+    );
+    await tester.pump();
+    await tester.pump(); // delivery notifies; screen reload fails.
+    // The already-loaded content remains; an honest non-destructive notice is shown; the
+    // full-screen error is NOT triggered.
+    expect(find.text('kept message'), findsOneWidget);
+    expect(find.byKey(const Key('conversation-detail-load-error')), findsNothing);
+    expect(find.textContaining('Could not refresh'), findsOneWidget);
+    await tester.pumpAndSettle(); // drain the transient SnackBar timer.
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a send write failure keeps the composed text and never reports success',
+      (WidgetTester tester) async {
+    final store = _FailingLoadStore(<G2dMessage>[])..failSave = true;
+    final repository = G2dMessageRepository(store: store);
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: _ControlledTransport(
+          ready: true, result: G2dSendResult.accepted),
+      conversationId: 'a',
+    );
+    addTearDown(delivery.dispose);
+    await pumpDetailWithStore(tester, repository, delivery: delivery);
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byKey(const Key('message-field')), 'important text');
+    await tester.tap(find.byKey(const Key('message-send')));
+    await tester.pump(); // append's write throws; failure surfaces.
+    final field = tester.widget<TextField>(find.byKey(const Key('message-field')));
+    expect(field.controller?.text, 'important text'); // text preserved
+    expect(find.textContaining('handed to the transport'), findsNothing); // never false success
+    // Busy recovered: the send action is available again for a legitimate retry.
+    expect(
+      tester.widget<FilledButton>(find.byKey(const Key('message-send'))).onPressed,
+      isNotNull,
+    );
+    await tester.pumpAndSettle(); // drain the failure SnackBar timer.
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a failed retry keeps the message and does not advance its delivery state',
+      (WidgetTester tester) async {
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'did not go', 1000, delivery: G2dDeliveryStatus.failed),
+    ]);
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: _ControlledTransport(
+          ready: true, result: G2dSendResult.unavailable),
+      conversationId: 'a',
+      maxSendAttempts: 1,
+      retryDelay: Duration.zero,
+    );
+    addTearDown(delivery.dispose);
+    await pumpDetailWithStore(tester, repository, delivery: delivery);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('message-retry-m1')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('message-retry-m1')));
+    await tester.pumpAndSettle();
+
+    final after = await repository.listFor('a');
+    expect(after, hasLength(1)); // message not lost
+    expect(after.single.deliveryStatus, G2dDeliveryStatus.failed); // not falsely advanced
+    expect(find.text('did not go'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a load that fails after the screen is disposed is safe',
+      (WidgetTester tester) async {
+    final store = _RaceMessageStore()..gate = true;
+    final repository = G2dMessageRepository(store: store);
+    await pumpDetailWithStore(tester, repository);
+    await tester.pump();
+    expect(store.pending.length, 1);
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: SizedBox())));
+    await tester.pump();
+    store.pending[0].completeError(const G2dMessageException('boom'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {
@@ -1971,6 +2101,39 @@ class _ThrowingMessageStore implements G2dMessageStore {
 
   @override
   Future<void> save(List<G2dMessage> messages) async {}
+}
+
+/// A store whose reads and/or writes can be made to fail on demand, so error-handling paths
+/// (initial-load failure, reload failure after a good load, send/save write failure) can be
+/// exercised deterministically against the real widget.
+class _FailingLoadStore implements G2dMessageStore {
+  _FailingLoadStore(this.backing);
+
+  List<G2dMessage> backing;
+  bool failLoad = false;
+  bool failSave = false;
+
+  @override
+  String get storeKind => 'failing';
+
+  @override
+  bool get isPersistent => false;
+
+  @override
+  Future<List<G2dMessage>> load() async {
+    if (failLoad) {
+      throw const G2dMessageException('read failed');
+    }
+    return List<G2dMessage>.unmodifiable(backing);
+  }
+
+  @override
+  Future<void> save(List<G2dMessage> messages) async {
+    if (failSave) {
+      throw const G2dMessageException('write failed');
+    }
+    backing = <G2dMessage>[...messages];
+  }
 }
 
 /// A message store whose [save] can be held pending via [gate], so tests can exercise

@@ -207,6 +207,19 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
       if (!mounted || seq != _loadSeq) {
         return;
       }
+      // A refresh that fails AFTER a conversation is already shown must not blank the valid,
+      // still-stored content the user is looking at (a transient store-read failure is not
+      // "the conversation is gone"). Keep the current view, give honest non-destructive
+      // feedback, and let a later successful load recover; the stored data is untouched. Only a
+      // failure with nothing loaded yet (the initial load) falls through to the error state.
+      if (_conversation != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not refresh this conversation. Showing the last loaded copy.'),
+          ),
+        );
+        return;
+      }
       setState(() {
         _conversation = null;
         _messages = const <G2dMessage>[];
