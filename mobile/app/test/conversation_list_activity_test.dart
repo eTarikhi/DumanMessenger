@@ -357,7 +357,7 @@ void main() {
     expect(find.text('Beta'), findsOneWidget);
   });
 
-  testWidgets('search ignores a stale body-match completing after a newer query',
+  testWidgets('a search burst coalesces to one scan and the newest query wins',
       (WidgetTester tester) async {
     final store = _RaceMessageStore();
     await tester.pumpWidget(
@@ -383,20 +383,21 @@ void main() {
     await tester.enterText(
         find.byKey(const Key('conversation-search')), 'two');
     await tester.pump();
-    expect(store.pending.length, 2);
-    // Newer 'two' resolves first -> matches c2.
-    store.pending[1].complete(<G2dMessage>[message('m2', 'c2', 'two', 1)]);
-    await tester.pumpAndSettle();
-    // Older 'one' resolves last -> must be ignored (newer query wins).
+    // Coalescing: at most one body scan is in flight, not one per keystroke.
+    expect(store.pending.length, 1);
+    // The in-flight 'one' scan resolves; a single trailing scan for the newest term 'two' starts.
     store.pending[0].complete(<G2dMessage>[message('m1', 'c1', 'one', 1)]);
     await tester.pumpAndSettle();
+    expect(store.pending.length, 2);
+    store.pending[1].complete(<G2dMessage>[message('m2', 'c2', 'two', 1)]);
+    await tester.pumpAndSettle();
+    // The newest query ('two') decides the result; the stale 'one' match did not win.
     expect(find.text('Two'), findsOneWidget);
     expect(find.text('One'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets(
-      'search ignores a stale same-query match completing after a newer one',
+  testWidgets('a same-query search burst coalesces and keeps the newest result',
       (WidgetTester tester) async {
     final store = _RaceMessageStore();
     await tester.pumpWidget(
@@ -416,29 +417,102 @@ void main() {
     );
     await tester.pumpAndSettle();
     store.gate = true;
-    // Type x, then xx, then back to x: two in-flight matches share the query string 'x'.
+    // Type x, then xx, then back to x: the burst must not launch a scan per keystroke.
     await tester.enterText(find.byKey(const Key('conversation-search')), 'x');
     await tester.pump();
     await tester.enterText(find.byKey(const Key('conversation-search')), 'xx');
     await tester.pump();
     await tester.enterText(find.byKey(const Key('conversation-search')), 'x');
     await tester.pump();
-    expect(store.pending.length, 3);
-    // Newest 'x' op resolves: both conversations match.
-    store.pending[2].complete(<G2dMessage>[
+    expect(store.pending.length, 1); // coalesced: one scan, not three
+    // The 'x' scan resolves (both match); a single trailing scan for the newest 'x' runs.
+    store.pending[0].complete(<G2dMessage>[
       message('m1', 'c1', 'x', 1),
       message('m2', 'c2', 'x', 1),
     ]);
     await tester.pumpAndSettle();
-    store.pending[1].complete(<G2dMessage>[]); // 'xx' -> ignored
-    await tester.pumpAndSettle();
-    // Oldest 'x' op resolves LAST with only c1: a same-query stale result. It must not
-    // overwrite the newer result and drop 'Two'.
-    store.pending[0].complete(<G2dMessage>[message('m1', 'c1', 'x', 1)]);
+    store.pending[1].complete(<G2dMessage>[
+      message('m1', 'c1', 'x', 1),
+      message('m2', 'c2', 'x', 1),
+    ]);
     await tester.pumpAndSettle();
     expect(find.text('One'), findsOneWidget);
     expect(find.text('Two'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'clearing the search while a scan is in flight discards its result',
+      (WidgetTester tester) async {
+    final store = _RaceMessageStore();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationListScreen(
+          repository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[
+                conversation('c1', 'One'),
+                conversation('c2', 'Two'),
+              ],
+            ),
+          ),
+          messageRepository: G2dMessageRepository(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    store.gate = true;
+    await tester.enterText(
+        find.byKey(const Key('conversation-search')), 'two');
+    await tester.pump();
+    expect(store.pending.length, 1);
+    // Clear the search while the 'two' scan is still running.
+    await tester.tap(find.byKey(const Key('conversation-search-clear')));
+    await tester.pump();
+    // The stale in-flight scan resolves now; it must not repopulate a filtered set.
+    store.pending[0].complete(<G2dMessage>[message('m2', 'c2', 'two', 1)]);
+    await tester.pumpAndSettle();
+    // With the search cleared, every conversation is shown again.
+    expect(find.text('One'), findsOneWidget);
+    expect(find.text('Two'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a large inbox renders lazily without overflow, newest-first',
+      (WidgetTester tester) async {
+    final conversations = <G2dConversation>[
+      for (var i = 0; i < 150; i++) conversation('c$i', 'Conversation $i'),
+    ];
+    final messages = <G2dMessage>[
+      for (var i = 0; i < 150; i++) ...<G2dMessage>[
+        message('m${i}a', 'c$i', 'short body $i', 1000 + i),
+        message(
+          'm${i}b',
+          'c$i',
+          'A deliberately long preview body meant to exercise truncation and ellipsis '
+              'behaviour across many rows in a large conversation list on a narrow screen.',
+          2000 + i,
+        ),
+      ],
+    ];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationListScreen(
+          repository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(initial: conversations),
+          ),
+          messageRepository: repo(messages),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    // Lazy building: only a small window of the 150 rows is built, so a large list stays
+    // responsive. The newest conversation (c149, latest message time) leads the list.
+    final built = find.byType(ListTile).evaluate().length;
+    expect(built, greaterThan(0));
+    expect(built, lessThan(150));
+    expect(find.byKey(const Key('conversation-c149')), findsOneWidget);
   });
 
   // --- unread tracking --------------------------------------------------------

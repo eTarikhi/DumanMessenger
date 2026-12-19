@@ -58,10 +58,18 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
   Set<String> _matchedIds = const <String>{};
 
   /// Monotonic token identifying the latest body-match request. Each new search (and each
-  /// clear/empty) advances it; an in-flight [_refreshMatches] applies its result only if its
-  /// captured token is still current. This is what stops an *older* asynchronous match — even
-  /// for the *same* query string — from overwriting a newer result.
+  /// clear/empty) advances it; an in-flight match applies its result only if its captured token
+  /// is still current. This is what stops an *older* asynchronous match — even for the *same*
+  /// query string — from overwriting a newer result.
   int _searchSeq = 0;
+
+  /// Whether a body-match scan is currently in flight, and the newest term requested while it was.
+  /// A burst of keystrokes must not each trigger a separate full-document scan (the encrypted
+  /// store decrypts the whole messages document per read): while one scan runs, later keystrokes
+  /// only record the latest term, and a single trailing scan runs when the current one finishes.
+  /// This is a minimal in-flight coalescing guard — no timer, no cache, no new architecture.
+  bool _searchRunning = false;
+  String? _pendingQuery;
 
   @override
   void initState() {
@@ -154,10 +162,11 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
       await _load();
       // A body search may still be active while the thread was open. [_load] refreshes the
       // conversations and their previews, but the message-body match set is computed separately;
-      // recompute it so the filtered results stay consistent with what is actually stored after
-      // returning (e.g. a matching message added, edited or deleted inside the thread).
+      // re-request it so the filtered results stay consistent with what is actually stored after
+      // returning (e.g. a matching message added, edited or deleted inside the thread). The
+      // coalescing guard means this never overlaps a scan already in flight.
       if (_query.trim().isNotEmpty) {
-        await _refreshMatches(_query);
+        _requestMatches(_query);
       }
     }
   }
@@ -168,32 +177,56 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
       if (query.trim().isEmpty) {
         _searchSeq++; // invalidate any in-flight body-match so it cannot repopulate results
         _matchedIds = const <String>{};
+        _pendingQuery = null; // nothing should run once the in-flight scan finishes
       }
     });
     if (query.trim().isNotEmpty) {
-      unawaited(_refreshMatches(query));
+      _requestMatches(query);
     }
   }
 
-  /// Best-effort message-body match. If the read fails, matching falls back to titles only
-  /// (the list stays usable); search never blanks the threads or claims anything about them.
-  Future<void> _refreshMatches(String query) async {
+  /// Best-effort message-body match, coalesced so a burst of keystrokes never runs more than one
+  /// scan at a time. If a scan is already running, [query] is remembered as the newest pending
+  /// term (run once when the current scan finishes) instead of launching a second full-document
+  /// read. If a read fails, matching falls back to titles only (the list stays usable); search
+  /// never blanks the threads or claims anything about them.
+  void _requestMatches(String query) {
+    if (_searchRunning) {
+      _pendingQuery = query; // the running scan picks this up as a single trailing refresh
+      return;
+    }
+    unawaited(_runMatches(query));
+  }
+
+  Future<void> _runMatches(String query) async {
     final G2dMessageRepository? messages = widget.messageRepository;
     if (messages == null) {
       return;
     }
-    final int seq = ++_searchSeq; // this request is now the latest
+    _searchRunning = true;
+    String current = query;
     try {
-      final Set<String> ids = await messages.conversationIdsMatching(query);
-      if (!mounted || seq != _searchSeq) {
-        return; // a newer search (or a clear) superseded this one — discard it
+      while (true) {
+        final int seq = ++_searchSeq; // this scan is now the latest
+        Set<String> ids;
+        try {
+          ids = await messages.conversationIdsMatching(current);
+        } catch (_) {
+          ids = const <String>{};
+        }
+        if (!mounted || seq != _searchSeq) {
+          return; // a newer search (or a clear) superseded this scan — discard it
+        }
+        setState(() => _matchedIds = ids);
+        final String? next = _pendingQuery;
+        if (next == null) {
+          return;
+        }
+        _pendingQuery = null;
+        current = next;
       }
-      setState(() => _matchedIds = ids);
-    } catch (_) {
-      if (!mounted || seq != _searchSeq) {
-        return;
-      }
-      setState(() => _matchedIds = const <String>{});
+    } finally {
+      _searchRunning = false;
     }
   }
 
@@ -203,6 +236,7 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
       _query = '';
       _searchSeq++; // invalidate any in-flight body-match
       _matchedIds = const <String>{};
+      _pendingQuery = null;
     });
   }
 
