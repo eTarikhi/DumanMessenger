@@ -12,6 +12,7 @@ before acting on any phase.** Nothing in this file is a source-of-truth substitu
 **Audience:** Qwen Work Desktop (via the `dumanmessenger` skill) and the owner.
 **Companion documents:** `docs/development/qwen/dumanmessenger/SKILL.md`,
 `docs/development/QWEN-WORK-DESKTOP-HANDOFF.md` (same directory as this file),
+`docs/development/DUMAN-DEVELOPMENT-GOVERNANCE.md` (owner-approved governance policies),
 `AGENTS.md` (repo root).
 
 ---

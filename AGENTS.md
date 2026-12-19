@@ -2,9 +2,11 @@
 
 Concise, tool-agnostic rules for any AI development agent working on this repository.
 The authoritative operational detail for Qwen Work Desktop is the `dumanmessenger` skill
-(`docs/development/qwen/dumanmessenger/SKILL.md`). This file must never contradict it or
-the roadmap (`docs/development/QWEN-DEVELOPMENT-ROADMAP.md`). When two documents appear to
-conflict, stop and ask the owner — do not pick a winner.
+(`docs/development/qwen/dumanmessenger/SKILL.md`). This file must never contradict it, the
+roadmap (`docs/development/QWEN-DEVELOPMENT-ROADMAP.md`), or the owner-approved development
+governance policies (`docs/development/DUMAN-DEVELOPMENT-GOVERNANCE.md`) — the primary reference
+for those policies. When two documents appear to conflict, stop and ask the owner — do not pick a
+winner.
 
 ## Repository
 
@@ -91,5 +93,6 @@ stop and ask — never widen scope, never invent facts, never claim unverified r
 
 - `docs/development/qwen/dumanmessenger/SKILL.md` — Qwen Work Desktop operating contract.
 - `docs/development/QWEN-DEVELOPMENT-ROADMAP.md` — phases 0–5 and acceptance criteria.
+- `docs/development/DUMAN-DEVELOPMENT-GOVERNANCE.md` — approved development-governance policies (primary reference).
 - `docs/development/QWEN-WORK-DESKTOP-HANDOFF.md` — registration, first task, limitations.
 - `docs/mobile/` (ADRs, architecture, checklists), `reports/mobile/` (executed evidence).
