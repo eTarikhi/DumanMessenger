@@ -451,6 +451,7 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
                   ? null
                   : IconButton(
                       key: const Key('conversation-search-clear'),
+                      tooltip: 'Clear search',
                       icon: const Icon(Icons.close),
                       onPressed: _clearSearch,
                     ),
@@ -622,18 +623,26 @@ class _UnreadBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ColorScheme colors = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-      decoration: BoxDecoration(
-        color: colors.primary,
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Text(
-        count > 99 ? '99+' : '$count',
-        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-              color: colors.onPrimary,
-              fontWeight: FontWeight.bold,
-            ),
+    // Announce the count as unread messages rather than a bare digit, which a screen reader
+    // would otherwise merge into the row ambiguously (it already reads the total message count).
+    // ExcludeSemantics on the visual number prevents a duplicate "2" announcement.
+    return Semantics(
+      label: count == 1 ? '1 unread message' : '$count unread messages',
+      child: ExcludeSemantics(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+          decoration: BoxDecoration(
+            color: colors.primary,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Text(
+            count > 99 ? '99+' : '$count',
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  color: colors.onPrimary,
+                  fontWeight: FontWeight.bold,
+                ),
+          ),
+        ),
       ),
     );
   }

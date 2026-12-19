@@ -625,6 +625,43 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  // --- accessibility semantics ------------------------------------------------
+
+  testWidgets('unread count is announced meaningfully to assistive technology',
+      (WidgetTester tester) async {
+    final handle = tester.ensureSemantics();
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[
+        conversation('a', 'Alpha', lastReadMillis: 1000),
+      ],
+      messages: <G2dMessage>[
+        message('in1', 'a', 'hello', 3000, incoming: true),
+        message('in2', 'a', 'there', 4000, incoming: true),
+      ],
+    );
+    // The row's merged semantics must say "2 unread messages", not a bare ambiguous "2".
+    final label = tester.getSemantics(find.byKey(const Key('conversation-a'))).label;
+    expect(label, contains('2 unread messages'));
+    handle.dispose();
+  });
+
+  testWidgets('clear-search control exposes an accessible name',
+      (WidgetTester tester) async {
+    final handle = tester.ensureSemantics();
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[conversation('a', 'Alpha')],
+      messages: <G2dMessage>[],
+    );
+    await tester.enterText(find.byKey(const Key('conversation-search')), 'zzz');
+    await tester.pumpAndSettle();
+    // Previously the icon button had no semantic label at all (announced as an unlabeled button).
+    final node = tester.getSemantics(find.byKey(const Key('conversation-search-clear')));
+    expect(node.tooltip, 'Clear search');
+    handle.dispose();
+  });
+
   // --- detail screen honesty --------------------------------------------------
 
   test('deleting a message recounts unread and refreshes the preview', () async {
