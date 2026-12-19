@@ -2062,6 +2062,224 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
+
+  // --- permanent composer & lifecycle regression coverage (STEP 33) ----------
+
+  // Wires a detail screen whose reads come from a caller-gated store, plus a delivery backed by a
+  // SEPARATE plain store so the delivery's own persistence never consumes the screen's gated
+  // reads. Each emitInbound triggers exactly one delivery notification -> one _load().
+  Future<_RaceHarness> pumpRace(WidgetTester tester) async {
+    final store = _RaceMessageStore()..gate = true;
+    final screenRepo = G2dMessageRepository(store: store);
+    final deliveryRepo = repo(<G2dMessage>[]);
+    final transport = _StreamTransport();
+    final delivery = G2dMessageDelivery(
+      repository: deliveryRepo,
+      transport: transport,
+      conversationId: 'a',
+    );
+    delivery.start();
+    addTearDown(() async {
+      await transport.close();
+      delivery.dispose();
+    });
+    await pumpDetailWithStore(tester, screenRepo, delivery: delivery);
+    await tester.pump(); // initial _load() reaches its gated read.
+    return _RaceHarness(store, transport);
+  }
+
+  testWidgets('empty and whitespace-only Send creates no message and preserves the text',
+      (WidgetTester tester) async {
+    final repository = repo(<G2dMessage>[]);
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: _ControlledTransport(
+          ready: true, result: G2dSendResult.accepted),
+      conversationId: 'a',
+    );
+    addTearDown(delivery.dispose);
+    await pumpDetailWithStore(tester, repository, delivery: delivery);
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byKey(const Key('message-field')), '   ');
+    await tester.tap(find.byKey(const Key('message-send')));
+    await tester.pump(); // rejected; honest feedback shown
+    expect(await repository.listFor('a'), isEmpty); // nothing created
+    expect(find.textContaining('A message needs some text'), findsOneWidget);
+    final field = tester.widget<TextField>(find.byKey(const Key('message-field')));
+    expect(field.controller?.text, '   '); // composed text preserved, not silently cleared
+    expect(
+      tester.widget<FilledButton>(find.byKey(const Key('message-send'))).onPressed,
+      isNotNull,
+    ); // busy recovered after the rejection
+    await tester.pumpAndSettle(); // drain the feedback SnackBar timer
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a completed send clears the composer only after persisting',
+      (WidgetTester tester) async {
+    final repository = repo(<G2dMessage>[]);
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: _ControlledTransport(
+          ready: true, result: G2dSendResult.unavailable),
+      conversationId: 'a',
+      maxSendAttempts: 1,
+      retryDelay: Duration.zero,
+    );
+    addTearDown(delivery.dispose);
+    await pumpDetailWithStore(tester, repository, delivery: delivery);
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byKey(const Key('message-field')), 'Hello there');
+    await tester.tap(find.byKey(const Key('message-send')));
+    await tester.pumpAndSettle();
+
+    final field = tester.widget<TextField>(find.byKey(const Key('message-field')));
+    expect(field.controller?.text, isEmpty); // cleared only after the operation completes
+    final stored = await repository.listFor('a');
+    expect(stored, hasLength(1));
+    expect(stored.single.body, 'Hello there');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the send action is announced and disabled while a send is in flight',
+      (WidgetTester tester) async {
+    final handle = tester.ensureSemantics();
+    final store = _GatedMessageStore();
+    final repository = G2dMessageRepository(store: store);
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: _ControlledTransport(
+          ready: true, result: G2dSendResult.unavailable),
+      conversationId: 'a',
+      maxSendAttempts: 1,
+      retryDelay: Duration.zero,
+    );
+    addTearDown(delivery.dispose);
+    await pumpDetailWithStore(tester, repository, delivery: delivery);
+    await tester.pumpAndSettle();
+
+    expect(tester.getSemantics(find.byKey(const Key('message-send'))).label,
+        contains('Send'));
+    expect(
+      tester.widget<FilledButton>(find.byKey(const Key('message-send'))).onPressed,
+      isNotNull,
+    );
+
+    store.gate = Completer<void>();
+    await tester.enterText(find.byKey(const Key('message-field')), 'Hello');
+    await tester.tap(find.byKey(const Key('message-send')));
+    await tester.pump();
+    expect(
+      tester.widget<FilledButton>(find.byKey(const Key('message-send'))).onPressed,
+      isNull,
+    );
+
+    store.gate!.complete();
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<FilledButton>(find.byKey(const Key('message-send'))).onPressed,
+      isNotNull,
+    );
+    handle.dispose();
+  });
+
+  testWidgets('success -> failed refresh -> successful refresh keeps content until replaced',
+      (WidgetTester tester) async {
+    final h = await pumpRace(tester);
+    h.store.pending[0].complete(<G2dMessage>[message('m1', 'a', 'first', 1000)]);
+    await tester.pumpAndSettle();
+    expect(find.text('first'), findsOneWidget);
+
+    h.transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeMessage(
+          messageId: 'ina', conversationId: 'a', body: 'x'),
+    );
+    await tester.pump();
+    await tester.pump();
+    h.store.pending[1].completeError(const G2dMessageException('read failed'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('first'), findsOneWidget); // preserved through the failure
+    expect(find.byKey(const Key('conversation-detail-load-error')), findsNothing);
+    expect(find.textContaining('Could not refresh'), findsOneWidget);
+    await tester.pumpAndSettle();
+
+    h.transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeMessage(
+          messageId: 'inb', conversationId: 'a', body: 'y'),
+    );
+    await tester.pump();
+    await tester.pump();
+    h.store.pending[2].complete(<G2dMessage>[
+      message('m1', 'a', 'first', 1000),
+      message('m2', 'a', 'recovered', 2000),
+    ]);
+    await tester.pumpAndSettle();
+    expect(find.text('recovered'), findsOneWidget); // replaced only on success
+    expect(find.text('first'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a newer failed reload preserves content while an older successful reload is discarded',
+      (WidgetTester tester) async {
+    final h = await pumpRace(tester);
+    h.store.pending[0].complete(<G2dMessage>[message('m1', 'a', 'first', 1000)]);
+    await tester.pumpAndSettle();
+    expect(find.text('first'), findsOneWidget);
+
+    h.transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeMessage(
+          messageId: 'inc', conversationId: 'a', body: 'c'),
+    );
+    await tester.pump();
+    await tester.pump();
+    h.transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeMessage(
+          messageId: 'ind', conversationId: 'a', body: 'd'),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(h.store.pending.length, 3);
+    // Newer reload fails first -> preserves the shown content.
+    h.store.pending[2].completeError(const G2dMessageException('read failed'));
+    await tester.pump();
+    await tester.pump();
+    // Older reload succeeds afterwards -> must be discarded by the load token, not overwrite.
+    h.store.pending[1].complete(<G2dMessage>[
+      message('m1', 'a', 'first', 1000),
+      message('mx', 'a', 'older-stale', 1500),
+    ]);
+    await tester.pumpAndSettle();
+    expect(find.text('first'), findsOneWidget); // preserved
+    expect(find.text('older-stale'), findsNothing); // older snapshot discarded
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('composer text survives an unrelated refresh failure and content stays visible',
+      (WidgetTester tester) async {
+    final h = await pumpRace(tester);
+    h.store.pending[0].complete(<G2dMessage>[message('m1', 'a', 'first', 1000)]);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('message-field')), 'typing a reply');
+
+    h.transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeMessage(
+          messageId: 'ine', conversationId: 'a', body: 'e'),
+    );
+    await tester.pump();
+    await tester.pump();
+    h.store.pending[1].completeError(const G2dMessageException('read failed'));
+    await tester.pump();
+    await tester.pump();
+
+    final field = tester.widget<TextField>(find.byKey(const Key('message-field')));
+    expect(field.controller?.text, 'typing a reply'); // composer untouched by refresh
+    expect(find.text('first'), findsOneWidget); // content preserved
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {
@@ -2206,6 +2424,15 @@ class _FakeTransport implements G2dMessageTransport {
 
   @override
   Stream<bool> get linkUp => const Stream<bool>.empty();
+}
+
+/// Pairs a gated screen store with the transport used to trigger reloads, so a lifecycle test can
+/// complete concurrent _load() reads (success or error) in a chosen order.
+class _RaceHarness {
+  _RaceHarness(this.store, this.transport);
+
+  final _RaceMessageStore store;
+  final _StreamTransport transport;
 }
 
 /// A transport whose inbound stream the test can push real encoded envelopes into, so the
