@@ -2330,6 +2330,61 @@ void main() {
     expect(find.text('One'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  // --- conversation list error recovery (STEP 35) ----------------------------
+
+  testWidgets('a refresh-on-return failure preserves the loaded conversation list',
+      (WidgetTester tester) async {
+    final convStore = _FailingConvStore(<G2dConversation>[
+      conversation('c1', 'One'),
+    ]);
+    final convRepo = G2dConversationRepository(store: convStore);
+    await tester.pumpWidget(
+      MaterialApp(
+        initialRoute: AppRoutes.conversations,
+        routes: <String, WidgetBuilder>{
+          AppRoutes.conversations: (_) =>
+              ConversationListScreen(repository: convRepo),
+          AppRoutes.conversationDetail: (_) => const _SelfPopDetail(),
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('One'), findsOneWidget); // initial list loaded
+
+    convStore.failList = true; // subsequent list() reads now throw
+    await tester.tap(find.text('One')); // open -> return -> refresh _load() fails
+    await tester.pumpAndSettle();
+
+    // The failed refresh must NOT blank the loaded list or show the full-screen error.
+    expect(find.text('One'), findsOneWidget); // valid content preserved
+    expect(find.byKey(const Key('conversations-load-error')), findsNothing);
+    expect(
+      find.textContaining('Could not refresh the conversation list'),
+      findsOneWidget,
+    );
+    await tester.pumpAndSettle(); // drain the notice SnackBar timer
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('an initial list read failure shows a recoverable error state',
+      (WidgetTester tester) async {
+    final convStore = _FailingConvStore(<G2dConversation>[
+      conversation('c1', 'One'),
+    ])
+      ..failList = true;
+    final convRepo = G2dConversationRepository(store: convStore);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationListScreen(repository: convRepo),
+      ),
+    );
+    await tester.pumpAndSettle();
+    // Nothing was loaded yet, so the initial failure legitimately shows the error state.
+    expect(find.byKey(const Key('conversations-load-error')), findsOneWidget);
+    expect(find.text('One'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {
@@ -2483,6 +2538,59 @@ class _RaceHarness {
 
   final _RaceMessageStore store;
   final _StreamTransport transport;
+}
+
+/// A conversation store whose [load] can be made to fail on demand, to exercise the list screen's
+/// refresh-failure and initial-load-failure recovery paths against the real widget.
+class _FailingConvStore implements G2dConversationStore {
+  _FailingConvStore(this._conversations);
+
+  List<G2dConversation> _conversations;
+  bool failList = false;
+
+  @override
+  String get storeKind => 'failing-conv';
+
+  @override
+  bool get isPersistent => false;
+
+  @override
+  Future<List<G2dConversation>> load() async {
+    if (failList) {
+      throw const G2dConversationException('read failed');
+    }
+    return List<G2dConversation>.unmodifiable(_conversations);
+  }
+
+  @override
+  Future<void> save(List<G2dConversation> conversations) async {
+    _conversations = <G2dConversation>[...conversations];
+  }
+}
+
+/// Stand-in for the detail route that pops itself on its first frame, so a test can drive
+/// Conversation List -> detail -> return (the refresh-on-return path) without a real thread.
+class _SelfPopDetail extends StatefulWidget {
+  const _SelfPopDetail();
+
+  @override
+  State<_SelfPopDetail> createState() => _SelfPopDetailState();
+}
+
+class _SelfPopDetailState extends State<_SelfPopDetail> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        Navigator.of(context).pop();
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      const Scaffold(body: Center(child: Text('detail')));
 }
 
 /// A transport whose inbound stream the test can push real encoded envelopes into, so the

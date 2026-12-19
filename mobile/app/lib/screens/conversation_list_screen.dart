@@ -128,6 +128,22 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
       if (!mounted || seq != _loadSeq) {
         return;
       }
+      // The production conversation store is Keystore-backed and a read can transiently fail.
+      // A refresh (return-from-thread, or a create/rename reload) that fails AFTER the list was
+      // already shown must not blank the valid, still-stored conversations the user is looking
+      // at — a failed read is not "there are no conversations". Keep the loaded list and give an
+      // honest, non-destructive notice; a later successful load recovers. Only a failure with
+      // nothing loaded yet (the initial load) falls through to the recoverable error state.
+      if (_conversations != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Could not refresh the conversation list. Showing the last loaded copy.',
+            ),
+          ),
+        );
+        return;
+      }
       setState(() {
         _conversations = const <G2dConversation>[];
         _loadError = error.toString();
