@@ -71,6 +71,14 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
   bool _searchRunning = false;
   String? _pendingQuery;
 
+  /// Monotonic token for the latest [_load()]. The conversation list and its activity/unread
+  /// summary are read asynchronously (and the activity read is not serialized), so two [_load()]
+  /// calls — for example a refresh-on-return from a thread overlapping a create/rename/delete
+  /// reload — can finish out of order. A load applies its snapshot only while it is still the
+  /// newest one; a superseded load is discarded so an older list/activity read cannot clobber
+  /// more recent state (stale preview, count, ordering or unread badge).
+  int _loadSeq = 0;
+
   @override
   void initState() {
     super.initState();
@@ -86,6 +94,7 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
   }
 
   Future<void> _load() async {
+    final int seq = ++_loadSeq;
     try {
       final List<G2dConversation> loaded = await _repository.list();
       Map<String, G2dConversationActivity>? activity;
@@ -105,7 +114,9 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
           activity = null;
         }
       }
-      if (!mounted) {
+      if (!mounted || seq != _loadSeq) {
+        // Superseded by a newer load: the current view already reflects the newest started
+        // load, so discard this older snapshot instead of clobbering it (or re-rendering).
         return;
       }
       setState(() {
@@ -114,7 +125,7 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
         _loadError = null;
       });
     } catch (error) {
-      if (!mounted) {
+      if (!mounted || seq != _loadSeq) {
         return;
       }
       setState(() {

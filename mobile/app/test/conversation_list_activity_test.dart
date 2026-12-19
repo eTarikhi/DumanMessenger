@@ -2280,6 +2280,56 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
+
+  // --- conversation list load-race resilience (STEP 34) ----------------------
+
+  testWidgets('an overlapping older list/activity reload cannot clobber a newer one',
+      (WidgetTester tester) async {
+    // The activity read is gated, so two _load() calls (the initial load and a create-triggered
+    // reload) are in flight at once. The newer reload must win; an older snapshot completing
+    // afterwards must not drop the newly created conversation or regress the list.
+    final msgStore = _RaceMessageStore()..gate = true;
+    final convRepo = G2dConversationRepository(
+      store: G2dInMemoryConversationStore(
+        initial: <G2dConversation>[conversation('c1', 'One')],
+      ),
+    );
+    final msgRepo = G2dMessageRepository(store: msgStore);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationListScreen(
+          repository: convRepo,
+          messageRepository: msgRepo,
+        ),
+      ),
+    );
+    await tester.pump(); // _load()#1: list() resolved, activityFor gated -> pending[0].
+    expect(msgStore.pending.length, 1);
+
+    // Create a conversation while #1 is still awaiting its activity read -> _load()#2.
+    await tester.tap(find.byKey(const Key('conversation-create-fab')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+        find.byKey(const Key('conversation-title-field')), 'Two');
+    await tester.tap(find.byKey(const Key('conversation-create-confirm')));
+    await tester.pump(); // create completes; _load()#2 -> activityFor gated -> pending[1].
+    expect(msgStore.pending.length, 2);
+
+    // Newer (#2, post-create) resolves first; older (#1, pre-create) resolves afterwards.
+    msgStore.pending[1].complete(<G2dMessage>[
+      message('m1', 'c1', 'a', 1000),
+    ]);
+    await tester.pump();
+    msgStore.pending[0].complete(<G2dMessage>[
+      message('m1', 'c1', 'a', 1000),
+    ]); // stale older snapshot (knows only c1)
+    await tester.pumpAndSettle();
+
+    // The newer reload's result stands: the created conversation is present, not clobbered.
+    expect(find.text('Two'), findsOneWidget);
+    expect(find.text('One'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {
