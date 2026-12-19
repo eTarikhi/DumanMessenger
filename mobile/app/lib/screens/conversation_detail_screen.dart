@@ -76,6 +76,15 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
   /// message and is never counted as an "arrival while reading".
   bool _followRequested = false;
 
+  /// Monotonic token identifying the most recent [_load()]. The message reads are not
+  /// serialized, so two [_load()] calls (for example the initial load still awaiting its
+  /// read when a delivery notification or a post-send reload starts another) can finish out
+  /// of order. A load applies its snapshot, runs its scroll-follow callback and marks read
+  /// only while it is still the newest one; a superseded load discards its result entirely
+  /// instead of letting an older snapshot overwrite newer state. Bumped on every [_load()]
+  /// entry and never reset, so it only ever grows within this State's lifetime.
+  int _loadSeq = 0;
+
   bool get _isNearBottom {
     if (!_scrollController.hasClients) {
       return true;
@@ -133,6 +142,7 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
   }
 
   Future<void> _load() async {
+    final int seq = ++_loadSeq;
     final String? id = widget.conversationId;
     final G2dConversationRepository? conversations =
         widget.conversationRepository;
@@ -149,7 +159,9 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
           conversation == null
               ? const <G2dMessage>[]
               : await widget.messageRepository!.listFor(id);
-      if (!mounted) {
+      if (!mounted || seq != _loadSeq) {
+        // Superseded by a newer load (or disposed): discard so an older snapshot cannot
+        // overwrite current state, clobber the seen-id set, or consume the follow flag.
         return;
       }
       // Decide arrival handling from the position *before* the new content is laid out, so a
@@ -178,7 +190,7 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
         }
       });
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) {
+        if (!mounted || seq != _loadSeq) {
           return;
         }
         if (wasAtBottom) {
@@ -192,7 +204,7 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
         await conversations.markRead(id, messages.last.createdAtMillis);
       }
     } catch (error) {
-      if (!mounted) {
+      if (!mounted || seq != _loadSeq) {
         return;
       }
       setState(() {

@@ -1728,6 +1728,210 @@ void main() {
     expect(find.byKey(const Key('new-messages-indicator')), findsNothing);
     expect(tester.takeException(), isNull);
   });
+
+  // --- async lifecycle & load-race resilience (STEP 29) ----------------------
+
+  Future<void> pumpDetailWithStore(
+    WidgetTester tester,
+    G2dMessageRepository repository, {
+    G2dMessageDelivery? delivery,
+  }) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repository,
+          delivery: delivery,
+        ),
+      ),
+    );
+  }
+
+  testWidgets('two overlapping delivery-triggered reloads keep the newest snapshot',
+      (WidgetTester tester) async {
+    // Reachable overlap: the initial load completes (so the screen is live), then two delivery
+    // notifications arrive back-to-back (e.g. an inbound persist and an ack), each starting a
+    // _load() while the previous is still awaiting its (now gated) read. The newest result must
+    // win even though the older in-flight reload resolves afterwards. The screen reads a gated
+    // store; the delivery persists to a separate plain store so its writes do not consume the
+    // screen's gated reads.
+    final store = _RaceMessageStore();
+    final screenRepo = G2dMessageRepository(store: store);
+    final deliveryRepo = repo(<G2dMessage>[message('m1', 'a', 'older', 1000)]);
+    final transport = _StreamTransport();
+    final delivery = G2dMessageDelivery(
+      repository: deliveryRepo,
+      transport: transport,
+      conversationId: 'a',
+    );
+    delivery.start();
+    addTearDown(() async {
+      await transport.close();
+      delivery.dispose();
+    });
+    await pumpDetailWithStore(tester, screenRepo, delivery: delivery);
+    await tester.pumpAndSettle(); // initial (ungated) load completes; screen is live.
+
+    store.gate = true; // hold every subsequent screen read.
+    transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'in1',
+        conversationId: 'a',
+        body: 'mid',
+      ),
+    );
+    await tester.pump();
+    transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'in2',
+        conversationId: 'a',
+        body: 'newest',
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(store.pending.length, 2); // two reloads in flight
+
+    // The newer reload resolves first with all three messages.
+    store.pending[1].complete(<G2dMessage>[
+      message('m1', 'a', 'older', 1000),
+      message('in1', 'a', 'mid', 2000),
+      message('in2', 'a', 'newest', 3000),
+    ]);
+    await tester.pumpAndSettle();
+    expect(find.text('newest'), findsOneWidget);
+
+    // The older in-flight reload completes afterwards WITHOUT 'newest'; it must be discarded.
+    store.pending[0].complete(<G2dMessage>[
+      message('m1', 'a', 'older', 1000),
+      message('in1', 'a', 'mid', 2000),
+    ]);
+    await tester.pumpAndSettle();
+    expect(find.text('newest'), findsOneWidget); // newest preserved
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a delivery-triggered reload cannot be overwritten by an older in-flight load',
+      (WidgetTester tester) async {
+    // The screen reads a gated store; the delivery persists to a separate plain store so its
+    // own writes do not consume the screen's gated reads. A delivery notification starts a
+    // second _load() while the initial one is still pending; the newer result must win.
+    final store = _RaceMessageStore()..gate = true;
+    final screenRepo = G2dMessageRepository(store: store);
+    final deliveryRepo = repo(<G2dMessage>[message('m1', 'a', 'older', 1000)]);
+    final transport = _StreamTransport();
+    final delivery = G2dMessageDelivery(
+      repository: deliveryRepo,
+      transport: transport,
+      conversationId: 'a',
+    );
+    delivery.start();
+    addTearDown(() async {
+      await transport.close();
+      delivery.dispose();
+    });
+    await pumpDetailWithStore(tester, screenRepo, delivery: delivery);
+    await tester.pump(); // _load() #1 pending.
+    expect(store.pending.length, 1);
+
+    transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'in1',
+        conversationId: 'a',
+        body: 'NEWEST',
+      ),
+    );
+    await tester.pump();
+    await tester.pump(); // delivery notifies; _load() #2 pending.
+    expect(store.pending.length, 2);
+
+    // Newer load resolves first with the two-message snapshot.
+    store.pending[1].complete(<G2dMessage>[
+      message('m1', 'a', 'older', 1000),
+      message('in1', 'a', 'NEWEST', 2000),
+    ]);
+    await tester.pumpAndSettle();
+    expect(find.text('NEWEST'), findsOneWidget);
+
+    // The stale initial load completes afterwards with only the older message.
+    store.pending[0].complete(<G2dMessage>[message('m1', 'a', 'older', 1000)]);
+    await tester.pumpAndSettle();
+    expect(find.text('NEWEST'), findsOneWidget); // newest preserved
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('completing a pending load after the screen is disposed is safe',
+      (WidgetTester tester) async {
+    final store = _RaceMessageStore()..gate = true;
+    final repository = G2dMessageRepository(store: store);
+    await pumpDetailWithStore(tester, repository);
+    await tester.pump();
+    expect(store.pending.length, 1);
+
+    // Navigate the screen away while its initial load is still in flight.
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: SizedBox())));
+    await tester.pump();
+    // The abandoned load now resolves; it must not mutate a disposed State or throw.
+    store.pending[0].complete(<G2dMessage>[message('m1', 'a', 'older', 1000)]);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a save completing after the screen is disposed does not touch a dead State',
+      (WidgetTester tester) async {
+    final store = _GatedMessageStore();
+    final repository = G2dMessageRepository(store: store);
+    await pumpDetailWithStore(tester, repository);
+    await tester.pumpAndSettle();
+    store.gate = Completer<void>();
+    await tester.enterText(find.byKey(const Key('message-field')), 'Hello');
+    await tester.tap(find.byKey(const Key('message-save')));
+    await tester.pump(); // append pending on the gated write.
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: SizedBox())));
+    await tester.pump();
+    store.gate!.complete(); // write finishes after the screen is gone.
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a delivery notification arriving after disposal raises no error',
+      (WidgetTester tester) async {
+    final repository = repo(<G2dMessage>[message('m1', 'a', 'older', 1000)]);
+    final transport = _StreamTransport();
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: transport,
+      conversationId: 'a',
+    );
+    delivery.start();
+    addTearDown(() async {
+      await transport.close();
+      delivery.dispose();
+    });
+    await pumpDetailWithStore(tester, repository, delivery: delivery);
+    await tester.pumpAndSettle();
+
+    // Dispose the screen (its delivery listener is removed in dispose), then a notification
+    // arrives. The removed listener means the dead State is never touched.
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: SizedBox())));
+    await tester.pump();
+    transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'in1',
+        conversationId: 'a',
+        body: 'after dispose',
+      ),
+    );
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {
