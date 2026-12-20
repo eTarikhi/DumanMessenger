@@ -71,6 +71,12 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
   bool _searchRunning = false;
   String? _pendingQuery;
 
+  /// True when the most recent body-match scan FAILED (e.g. a transient message-store read error),
+  /// so the visible results reflect TITLE matches only. Surfaced as an honest inline notice so the
+  /// user is not misled into thinking no message text matches when the body search could not run.
+  /// Reset on a successful scan, on clear, and when the query becomes empty.
+  bool _searchDegraded = false;
+
   /// Monotonic token for the latest [_load()]. The conversation list and its activity/unread
   /// summary are read asynchronously (and the activity read is not serialized), so two [_load()]
   /// calls — for example a refresh-on-return from a thread overlapping a create/rename/delete
@@ -251,6 +257,7 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
         _searchSeq++; // invalidate any in-flight body-match so it cannot repopulate results
         _matchedIds = const <String>{};
         _pendingQuery = null; // nothing should run once the in-flight scan finishes
+        _searchDegraded = false; // no active query -> no degraded-search notice
       }
     });
     if (query.trim().isNotEmpty) {
@@ -282,15 +289,20 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
       while (true) {
         final int seq = ++_searchSeq; // this scan is now the latest
         Set<String> ids;
+        bool degraded = false;
         try {
           ids = await messages.conversationIdsMatching(current);
         } catch (_) {
           ids = const <String>{};
+          degraded = true; // body-text search could not run; only title matches remain valid
         }
         if (!mounted || seq != _searchSeq) {
           return; // a newer search (or a clear) superseded this scan — discard it
         }
-        setState(() => _matchedIds = ids);
+        setState(() {
+          _matchedIds = ids;
+          _searchDegraded = degraded;
+        });
         final String? next = _pendingQuery;
         if (next == null) {
           return;
@@ -310,6 +322,7 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
       _searchSeq++; // invalidate any in-flight body-match
       _matchedIds = const <String>{};
       _pendingQuery = null;
+      _searchDegraded = false;
     });
   }
 
@@ -566,13 +579,39 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
             ),
           ),
         ),
+        // Honest notice when the message-text search could not run: the rows below reflect title
+        // matches only, so the user is not misled into thinking no message contains the term.
+        if (_query.trim().isNotEmpty && _searchDegraded)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+            child: Row(
+              key: const Key('conversation-search-degraded'),
+              children: <Widget>[
+                Icon(
+                  Icons.info_outline,
+                  size: 16,
+                  color: Theme.of(context).colorScheme.error,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    "Couldn't search message text right now. Showing title matches only.",
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ),
+              ],
+            ),
+          ),
         if (_query.trim().isNotEmpty && visible.isEmpty)
           Expanded(
             child: Center(
-              child: Padding(
+              child: SingleChildScrollView(
                 padding: const EdgeInsets.all(24),
                 child: Text(
-                  'No conversations match "${_query.trim()}".',
+                  _searchDegraded
+                      ? 'No title matches "${_query.trim()}". '
+                          '(Message-text search is unavailable right now.)'
+                      : 'No conversations match "${_query.trim()}".',
                   key: const Key('conversation-search-empty'),
                   textAlign: TextAlign.center,
                 ),

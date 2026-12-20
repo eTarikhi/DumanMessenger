@@ -2731,6 +2731,51 @@ void main() {
     expect(find.byKey(const Key('conversation-detail-load-error')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  // --- conversation list search fallback honesty (STEP 51) ---------------------
+
+  testWidgets('a failed message-text search honestly reports the title-only fallback',
+      (WidgetTester tester) async {
+    // When the body-match read fails, the list fell back to title matches silently and the
+    // no-match note falsely implied "no messages contain this". Now an inline notice and an
+    // honest empty-state wording communicate that only titles were checked.
+    final msgStore = _FailingLoadStore(<G2dMessage>[
+      message('m1', 'c1', 'the secret token', 1000),
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationListScreen(
+          repository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('c1', 'One')],
+            ),
+          ),
+          messageRepository: G2dMessageRepository(store: msgStore),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Baseline: a body-only query matches via stored message text (title 'One' lacks 'token').
+    await tester.enterText(find.byKey(const Key('conversation-search')), 'token');
+    await tester.pumpAndSettle();
+    expect(find.text('One'), findsOneWidget);
+    expect(find.byKey(const Key('conversation-search-degraded')), findsNothing);
+
+    // The message read now fails; 'nothing' matches no title and the body search cannot run.
+    msgStore.failLoad = true;
+    await tester.enterText(find.byKey(const Key('conversation-search')), 'nothing');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('conversation-search-degraded')), findsOneWidget);
+    final empty = tester.widget<Text>(find.byKey(const Key('conversation-search-empty')));
+    expect((empty.data ?? ''), contains('Message-text search is unavailable'));
+
+    // Clearing the query removes the degraded notice.
+    await tester.tap(find.byKey(const Key('conversation-search-clear')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('conversation-search-degraded')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {
