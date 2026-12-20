@@ -2477,6 +2477,97 @@ void main() {
     expect(find.text('newest preview'), findsOneWidget); // recovered fresh activity
     expect(tester.takeException(), isNull);
   });
+
+  // --- retained-activity snapshot consistency (STEP 39) ------------------------
+
+  testWidgets('a read whose activity refresh fails does not leave a stale unread badge',
+      (WidgetTester tester) async {
+    // The user opens a thread (its read watermark advances in the conversation store) and the
+    // message-activity read fails on the return refresh. The retained last-good preview must
+    // stay, but the unread badge must clear: the fresh watermark provably covers the retained
+    // newest message, so claiming unread would be false.
+    final convStore = _ReadTogglingConvStore(<G2dConversation>[
+      G2dConversation(
+        id: 'c1',
+        title: 'One',
+        createdAtMillis: 1000,
+        lastActivityMillis: 1000,
+        lastReadMillis: 1000,
+      ),
+    ]);
+    final msgStore = _FailingLoadStore(<G2dMessage>[
+      message('m1', 'c1', 'incoming body', 2000, incoming: true),
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationListScreen(
+          repository: G2dConversationRepository(store: convStore),
+          messageRepository: G2dMessageRepository(store: msgStore),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('conversation-unread-c1')), findsOneWidget); // unread initially
+
+    convStore.readC1 = true; // a read advanced the watermark to cover the newest message
+    msgStore.failLoad = true; // the activity read now fails on the next refresh
+    await tester.tap(find.byKey(const Key('conversation-create-fab')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+        find.byKey(const Key('conversation-title-field')), 'Two');
+    await tester.tap(find.byKey(const Key('conversation-create-confirm')));
+    await tester.pumpAndSettle();
+
+    // Preview preserved (non-destructive), but the stale unread badge is cleared.
+    expect(find.text('incoming body'), findsOneWidget);
+    expect(find.byKey(const Key('conversation-unread-c1')), findsNothing);
+    expect(find.textContaining('Could not refresh message previews'), findsOneWidget);
+    await tester.pumpAndSettle(); // drain the notice SnackBar timer
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a failed activity refresh keeps the unread badge when the newest message is still unread',
+      (WidgetTester tester) async {
+    // The watermark (1000) is BELOW the retained newest message (2000): the message is genuinely
+    // unread, so the retained badge must NOT be cleared — clearing it would hide a real unread.
+    final convStore = _ReadTogglingConvStore(<G2dConversation>[
+      G2dConversation(
+        id: 'c1',
+        title: 'One',
+        createdAtMillis: 1000,
+        lastActivityMillis: 1000,
+        lastReadMillis: 1000,
+      ),
+    ]);
+    final msgStore = _FailingLoadStore(<G2dMessage>[
+      message('m1', 'c1', 'incoming body', 2000, incoming: true),
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationListScreen(
+          repository: G2dConversationRepository(store: convStore),
+          messageRepository: G2dMessageRepository(store: msgStore),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('conversation-unread-c1')), findsOneWidget);
+
+    // No read happened (watermark 1000 < message 2000); the activity read fails on a refresh.
+    msgStore.failLoad = true;
+    await tester.tap(find.byKey(const Key('conversation-create-fab')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+        find.byKey(const Key('conversation-title-field')), 'Two');
+    await tester.tap(find.byKey(const Key('conversation-create-confirm')));
+    await tester.pumpAndSettle();
+
+    // Still genuinely unread -> retained badge preserved (not falsely cleared).
+    expect(find.byKey(const Key('conversation-unread-c1')), findsOneWidget);
+    expect(find.text('incoming body'), findsOneWidget);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {
@@ -2652,6 +2743,39 @@ class _FailingConvStore implements G2dConversationStore {
       throw const G2dConversationException('read failed');
     }
     return List<G2dConversation>.unmodifiable(_conversations);
+  }
+
+  @override
+  Future<void> save(List<G2dConversation> conversations) async {
+    _conversations = <G2dConversation>[...conversations];
+  }
+}
+
+/// A conversation store whose [load] can advance c1's read watermark on demand, so a test can
+/// exercise the retained-activity unread handling when a read succeeds but the activity refresh
+/// fails (STEP 39).
+class _ReadTogglingConvStore implements G2dConversationStore {
+  _ReadTogglingConvStore(this._conversations);
+
+  List<G2dConversation> _conversations;
+  bool readC1 = false;
+
+  @override
+  String get storeKind => 'read-toggle-conv';
+
+  @override
+  bool get isPersistent => false;
+
+  @override
+  Future<List<G2dConversation>> load() async {
+    return List<G2dConversation>.unmodifiable(_conversations.map(
+      (G2dConversation c) {
+        if (readC1 && c.id == 'c1') {
+          return c.withLastRead(2000);
+        }
+        return c;
+      },
+    ).toList());
   }
 
   @override

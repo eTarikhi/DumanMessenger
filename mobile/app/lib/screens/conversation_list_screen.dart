@@ -112,13 +112,41 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
         } catch (_) {
           // A failed activity re-read must not destroy the previews, unread badges and
           // ordering we already showed: the messages are still stored, only this refresh's
-          // read failed. Keep the last-good activity (still truthful) rather than blanking
-          // rows to a false "No messages yet". A brand-new conversation absent from that map
-          // still falls back to the neutral subtitle, and a removed one is gone from [loaded].
+          // read failed. Keep the last-good activity, but re-derive it against the FRESH
+          // conversation list so the retained data can never mislead:
+          //  * drop entries for conversations no longer present (deleted);
+          //  * leave a brand-new conversation absent from the retained map with no preview —
+          //    the honest "unknown / empty" answer;
+          //  * clear the unread count for any conversation whose fresh read watermark already
+          //    covers the retained newest message (lastReadMillis >= last.createdAtMillis):
+          //    the user has read everything we know about, so a lingering badge would claim
+          //    unread messages that provably do not exist. This uses only data already in
+          //    hand (the fresh watermark and the retained last message) — no re-read, no cache.
           // Only when nothing was ever loaded (the initial load) is there nothing to preserve,
           // so activity stays null and the neutral subtitle is the honest answer.
           activityRefreshFailed = true;
-          activity = _activity;
+          final Map<String, G2dConversationActivity>? previous = _activity;
+          if (previous != null) {
+            final Map<String, G2dConversationActivity> retained =
+                <String, G2dConversationActivity>{};
+            for (final G2dConversation conversation in loaded) {
+              final G2dConversationActivity? entry = previous[conversation.id];
+              if (entry == null) {
+                continue; // brand-new conversation: no known activity, neutral subtitle
+              }
+              final bool provablyRead = entry.last != null &&
+                  conversation.lastReadMillis >= entry.last!.createdAtMillis;
+              retained[conversation.id] =
+                  (provablyRead && entry.unread > 0)
+                      ? G2dConversationActivity(
+                          count: entry.count,
+                          last: entry.last,
+                          unread: 0,
+                        )
+                      : entry;
+            }
+            activity = retained;
+          }
         }
       }
       if (!mounted || seq != _loadSeq) {
@@ -131,7 +159,7 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
         _activity = activity;
         _loadError = null;
       });
-      if (activityRefreshFailed && activity != null) {
+      if (activityRefreshFailed && activity != null && activity.isNotEmpty) {
         // Honest, non-destructive notice: the threads and their previews are the last good
         // copy, not a claim that they are empty. A later successful read replaces them.
         ScaffoldMessenger.of(context).showSnackBar(
