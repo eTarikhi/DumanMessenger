@@ -2568,6 +2568,84 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
+
+  // --- detail scroll / read-state / new-message interaction (STEP 42) ----------
+
+  testWidgets('scrolling back to the bottom marks the newly-seen messages read',
+      (WidgetTester tester) async {
+    // A message that arrives while the user is scrolled up raises the pill and is NOT marked
+    // read. When the user then scrolls back to the bottom (clearing the pill, i.e. they have now
+    // seen it), the read watermark must advance too — otherwise the inbox still shows the thread
+    // unread even though the user just read it.
+    final msgs = <G2dMessage>[
+      for (var i = 0; i < 30; i++) message('m$i', 'a', 'body $i', 1000 + i),
+    ];
+    final repository = repo(msgs);
+    final convRepo = G2dConversationRepository(
+      store: G2dInMemoryConversationStore(
+        initial: <G2dConversation>[
+          G2dConversation(
+            id: 'a',
+            title: 'Alpha',
+            createdAtMillis: 1000,
+            lastActivityMillis: 1000,
+            lastReadMillis: 1000,
+          ),
+        ],
+      ),
+    );
+    final transport = _StreamTransport();
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: transport,
+      conversationId: 'a',
+    );
+    delivery.start();
+    addTearDown(() async {
+      await transport.close();
+      delivery.dispose();
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: convRepo,
+          messageRepository: repository,
+          delivery: delivery,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Opening at the bottom marks read up to the newest existing message (m29 @1029).
+    expect((await convRepo.findById('a'))!.lastReadMillis, 1029);
+
+    // Scroll up into history.
+    await tester.drag(find.byType(ListView), const Offset(0, 2000));
+    await tester.pumpAndSettle();
+
+    // A new message arrives while scrolled up: pill appears, watermark unchanged.
+    transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'in1',
+        conversationId: 'a',
+        body: 'arrived while up',
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('new-messages-indicator')), findsOneWidget);
+    expect((await convRepo.findById('a'))!.lastReadMillis, 1029); // not marked while up
+
+    // Scroll back to the bottom: pill clears AND the watermark advances to the seen message.
+    await tester.drag(find.byType(ListView), const Offset(0, -2000));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('new-messages-indicator')), findsNothing);
+    expect(
+      (await convRepo.findById('a'))!.lastReadMillis,
+      greaterThan(1029), // advanced to the newest (arrival-stamped) message
+    );
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {

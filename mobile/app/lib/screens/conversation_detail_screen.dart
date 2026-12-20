@@ -102,10 +102,27 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
   // Returning to the bottom by scrolling dismisses the new-messages pill.
   void _onScroll() {
     if (_newMessageCount == 0) {
+      return; // nothing was flagged as an unread arrival; nothing to settle
+    }
+    if (!_isNearBottom || !mounted) {
       return;
     }
-    if (_isNearBottom && mounted) {
-      setState(() => _newMessageCount = 0);
+    setState(() => _newMessageCount = 0);
+    // Reaching the bottom means the user has now seen the newest message, so advance the read
+    // watermark to it — the exact rule [_load] applies when a reload happens at the bottom
+    // (markRead only when wasAtBottom). Without this, the pill clears (signalling "caught up")
+    // while the conversation stays unread on the inbox until some later reload, a contradictory
+    // signal. markRead is idempotent (never moves backwards, skips no-op writes).
+    final G2dConversation? conversation = _conversation;
+    final List<G2dMessage>? messages = _messages;
+    final String? id = widget.conversationId;
+    final G2dConversationRepository? conversations = widget.conversationRepository;
+    if (conversation != null &&
+        messages != null &&
+        messages.isNotEmpty &&
+        id != null &&
+        conversations != null) {
+      unawaited(conversations.markRead(id, messages.last.createdAtMillis));
     }
   }
 
