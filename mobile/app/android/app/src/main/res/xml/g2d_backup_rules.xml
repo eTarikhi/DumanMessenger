@@ -13,4 +13,19 @@
     <exclude
         domain="file"
         path="identity/" />
+    <exclude
+        domain="file"
+        path="identity_keys/" />
+    <exclude
+        domain="file"
+        path="conversations/" />
+    <exclude
+        domain="file"
+        path="messages/" />
+    <exclude
+        domain="file"
+        path="bindings/" />
+    <exclude
+        domain="file"
+        path="peers/" />
 </full-backup-content>
