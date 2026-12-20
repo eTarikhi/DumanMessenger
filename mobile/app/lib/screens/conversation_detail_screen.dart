@@ -671,34 +671,38 @@ class _EmptyMessages extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Scrollable so the empty-state copy stays fully reachable at large text scales / short
+    // viewports instead of overflowing the non-scrolling Center (STEP 46).
     return Center(
       key: const Key('conversation-detail-empty'),
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(
-              Icons.chat_bubble_outline,
-              size: 40,
-              color: Theme.of(context).colorScheme.outline,
-            ),
-            const SizedBox(height: 12),
-            Text(
-              'No messages yet',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 6),
-            Text(
-              hasTransport
-                  ? 'No messages on this device yet. Writing one saves it here first; '
-                      'Send then hands it to an unverified transport.'
-                  : 'Write one below to store it on this device. There is no transport '
-                      'yet, so nothing leaves the phone and no delivery state exists.',
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.bodyMedium,
-            ),
-          ],
+      child: SingleChildScrollView(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                Icons.chat_bubble_outline,
+                size: 40,
+                color: Theme.of(context).colorScheme.outline,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'No messages yet',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              const SizedBox(height: 6),
+              Text(
+                hasTransport
+                    ? 'No messages on this device yet. Writing one saves it here first; '
+                        'Send then hands it to an unverified transport.'
+                    : 'Write one below to store it on this device. There is no transport '
+                        'yet, so nothing leaves the phone and no delivery state exists.',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -712,20 +716,24 @@ class _MissingConversation extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Scrollable so a long error/missing reason stays fully readable at large text scales /
+    // short viewports instead of overflowing (STEP 46).
     return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(
-              Icons.search_off,
-              size: 40,
-              color: Theme.of(context).colorScheme.outline,
-            ),
-            const SizedBox(height: 12),
-            Text(reason, textAlign: TextAlign.center),
-          ],
+      child: SingleChildScrollView(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                Icons.search_off,
+                size: 40,
+                color: Theme.of(context).colorScheme.outline,
+              ),
+              const SizedBox(height: 12),
+              Text(reason, textAlign: TextAlign.center),
+            ],
+          ),
         ),
       ),
     );
