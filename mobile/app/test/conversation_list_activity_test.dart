@@ -2385,6 +2385,98 @@ void main() {
     expect(find.text('One'), findsNothing);
     expect(tester.takeException(), isNull);
   });
+
+  // --- conversation list activity-refresh resilience (STEP 38) -----------------
+
+  testWidgets('a failed activity refresh preserves the last-good previews and unread',
+      (WidgetTester tester) async {
+    // The conversation list read succeeds during a refresh but the message-activity read
+    // fails. The messages are still stored, so the previews, unread badges and ordering the
+    // user was looking at must be preserved — not blanked to a false "No messages yet".
+    final msgStore = _FailingLoadStore(<G2dMessage>[
+      message('m1', 'c1', 'older', 1000),
+      message('m2', 'c1', 'the preview line', 2000, incoming: true),
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationListScreen(
+          repository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('c1', 'One')],
+            ),
+          ),
+          messageRepository: G2dMessageRepository(store: msgStore),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('the preview line'), findsOneWidget);
+    expect(find.byKey(const Key('conversation-unread-c1')), findsOneWidget);
+
+    msgStore.failLoad = true; // the next activity re-read throws
+    await tester.tap(find.byKey(const Key('conversation-create-fab')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+        find.byKey(const Key('conversation-title-field')), 'Two');
+    await tester.tap(find.byKey(const Key('conversation-create-confirm')));
+    await tester.pumpAndSettle();
+
+    // List refresh succeeded (both conversations shown); activity failed but was preserved.
+    expect(find.text('One'), findsOneWidget);
+    expect(find.text('Two'), findsOneWidget);
+    expect(find.text('the preview line'), findsOneWidget); // c1 preview preserved
+    expect(find.byKey(const Key('conversation-unread-c1')), findsOneWidget); // unread preserved
+    expect(find.textContaining('Could not refresh message previews'), findsOneWidget);
+    await tester.pumpAndSettle(); // drain the notice SnackBar timer
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a successful activity read after a failed one restores fresh data',
+      (WidgetTester tester) async {
+    // Recovery: after a failed activity refresh preserved the last-good copy, a later
+    // successful read replaces it with the truly-current preview.
+    final msgStore = _FailingLoadStore(<G2dMessage>[
+      message('m1', 'c1', 'old preview', 1000),
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationListScreen(
+          repository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('c1', 'One')],
+            ),
+          ),
+          messageRepository: G2dMessageRepository(store: msgStore),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('old preview'), findsOneWidget);
+
+    msgStore.failLoad = true; // a refresh whose activity read fails preserves the old preview
+    await tester.tap(find.byKey(const Key('conversation-create-fab')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+        find.byKey(const Key('conversation-title-field')), 'Two');
+    await tester.tap(find.byKey(const Key('conversation-create-confirm')));
+    await tester.pumpAndSettle();
+    expect(find.text('old preview'), findsOneWidget); // preserved through the failure
+    await tester.pumpAndSettle(); // drain the notice SnackBar timer
+
+    msgStore.failLoad = false; // the read recovers with newer data
+    msgStore.backing = <G2dMessage>[
+      message('m1', 'c1', 'old preview', 1000),
+      message('m2', 'c1', 'newest preview', 3000),
+    ];
+    await tester.tap(find.byKey(const Key('conversation-create-fab')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+        find.byKey(const Key('conversation-title-field')), 'Three');
+    await tester.tap(find.byKey(const Key('conversation-create-confirm')));
+    await tester.pumpAndSettle();
+    expect(find.text('newest preview'), findsOneWidget); // recovered fresh activity
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {

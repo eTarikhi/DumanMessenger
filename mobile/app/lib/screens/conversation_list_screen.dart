@@ -98,6 +98,7 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
     try {
       final List<G2dConversation> loaded = await _repository.list();
       Map<String, G2dConversationActivity>? activity;
+      bool activityRefreshFailed = false;
       final G2dMessageRepository? messages = widget.messageRepository;
       if (messages != null) {
         try {
@@ -109,9 +110,15 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
             },
           );
         } catch (_) {
-          // A failed activity read must not blank the conversation list: the threads are
-          // still real, only their preview is unknown. Fall back to the neutral subtitle.
-          activity = null;
+          // A failed activity re-read must not destroy the previews, unread badges and
+          // ordering we already showed: the messages are still stored, only this refresh's
+          // read failed. Keep the last-good activity (still truthful) rather than blanking
+          // rows to a false "No messages yet". A brand-new conversation absent from that map
+          // still falls back to the neutral subtitle, and a removed one is gone from [loaded].
+          // Only when nothing was ever loaded (the initial load) is there nothing to preserve,
+          // so activity stays null and the neutral subtitle is the honest answer.
+          activityRefreshFailed = true;
+          activity = _activity;
         }
       }
       if (!mounted || seq != _loadSeq) {
@@ -124,6 +131,17 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
         _activity = activity;
         _loadError = null;
       });
+      if (activityRefreshFailed && activity != null) {
+        // Honest, non-destructive notice: the threads and their previews are the last good
+        // copy, not a claim that they are empty. A later successful read replaces them.
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Could not refresh message previews. Showing the last loaded activity.',
+            ),
+          ),
+        );
+      }
     } catch (error) {
       if (!mounted || seq != _loadSeq) {
         return;
