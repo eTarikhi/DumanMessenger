@@ -926,6 +926,32 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('a clipboard failure shows an honest notice, never a false success',
+      (WidgetTester tester) async {
+    // A platform clipboard write can fail. The copy action must not throw an uncaught async
+    // error nor claim success — it reports the failure honestly. (STEP 44)
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (MethodCall call) async {
+        if (call.method == 'Clipboard.setData') {
+          throw PlatformException(code: 'unavailable', message: 'clipboard failed');
+        }
+        return null;
+      },
+    );
+    final repository = repo(<G2dMessage>[message('m1', 'a', 'copy me', 1000)]);
+    await pumpDetailOnly(tester, repository);
+
+    await tester.tap(find.byKey(const Key('message-copy-m1')));
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    expect(find.text('Message copied'), findsNothing); // no false success
+    expect(find.textContaining('Could not copy the message'), findsOneWidget); // honest failure
+    expect(find.text('copy me'), findsOneWidget); // message untouched
+    expect(tester.takeException(), isNull); // no uncaught async error
+  });
+
   // --- timestamp readability (STEP 8) ----------------------------------------
 
   Future<void> pumpDetailWithTime(

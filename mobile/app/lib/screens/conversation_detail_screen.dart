@@ -358,14 +358,27 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
   /// changes nothing about the stored message. The clipboard itself is owned by the operating
   /// system; this makes no claim about secure handling or automatic erasure.
   Future<void> _copyMessage(G2dMessage message) async {
-    await Clipboard.setData(ClipboardData(text: message.body));
+    // Copy is read-only and harmless, so it is never gated by _busy. A platform clipboard write
+    // can still fail (service unavailable, permission, etc.); that must not surface as an
+    // uncaught asynchronous error nor as a false "copied" confirmation. Report the outcome
+    // honestly: a success notice only when the write actually completed, otherwise a truthful
+    // failure notice. The copied text is the stored body verbatim; nothing is sent anywhere.
+    bool copied = false;
+    try {
+      await Clipboard.setData(ClipboardData(text: message.body));
+      copied = true;
+    } catch (_) {
+      copied = false;
+    }
     if (!mounted) {
       return;
     }
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Message copied'),
-        duration: Duration(seconds: 2),
+      SnackBar(
+        content: Text(
+          copied ? 'Message copied' : 'Could not copy the message on this device.',
+        ),
+        duration: const Duration(seconds: 2),
       ),
     );
   }
