@@ -3201,6 +3201,116 @@ void main() {
     expect(mixedActivity['a']!.last!.id, 'b2'); // highest id among the 2000s
     expect(mixedActivity['a']!.unread, 2); // both @2000 > 1000; tie-break keeps both unread
   });
+
+  testWidgets(
+      'equal latest-message timestamps order conversations by id, not input order',
+      (WidgetTester tester) async {
+    // STEP 82 gap: the existing ordering test uses distinct timestamps only. This proves the
+    // conversation-LIST tie-break resolves equal activity ranks deterministically by id,
+    // independent of the order the repository returns them (distinct from STEP 81, which
+    // covered newest-MESSAGE selection *within* one conversation).
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[
+        conversation('b', 'Beta'),
+        conversation('a', 'Alpha'),
+      ],
+      messages: <G2dMessage>[
+        message('m1', 'a', 'a newest', 2000),
+        message('m2', 'b', 'b newest', 2000),
+      ],
+    );
+    final double topA = tester.getRect(find.text('Alpha')).top;
+    final double topB = tester.getRect(find.text('Beta')).top;
+    expect(topA, lessThan(topB)); // tie at 2000 -> id 'a' before 'b' despite Beta listed first
+  });
+
+  testWidgets(
+      'active and empty conversations interleave by rank with an id tie-break',
+      (WidgetTester tester) async {
+    // Conversations with no messages rank by lastActivityMillis (fixture 1000); active ones by
+    // their newest message. Proves empties are neither forced to the top nor the bottom, that
+    // an active conversation below the empties' rank sorts after them, and that empty-vs-empty
+    // ties break deterministically by id.
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[
+        conversation('hi', 'HighEmpty'),
+        conversation('lo', 'LowActive'),
+        conversation('mid', 'MidEmpty'),
+        conversation('top', 'TopActive'),
+      ],
+      messages: <G2dMessage>[
+        message('m1', 'lo', 'low message', 500),
+        message('m2', 'top', 'top message', 5000),
+      ],
+    );
+    final double top = tester.getRect(find.text('TopActive')).top;
+    final double hi = tester.getRect(find.text('HighEmpty')).top;
+    final double mid = tester.getRect(find.text('MidEmpty')).top;
+    final double lo = tester.getRect(find.text('LowActive')).top;
+    expect(top, lessThan(hi)); // 5000 ranks above the empties (1000)
+    expect(hi, lessThan(mid)); // empty-vs-empty tie at 1000 -> id 'hi' before 'mid'
+    expect(mid, lessThan(lo)); // empties (1000) rank above the only-500 active conversation
+  });
+
+  testWidgets(
+      'a conversation whose activity becomes newer moves up without corrupting others',
+      (WidgetTester tester) async {
+    // A reload that reads changed activity: 'b' gains a newer message than 'a'. Initial order
+    // a(2000) > c(1500) > b(1000); after the change b(3000) > a(2000) > c(1500). The relative
+    // order of the untouched conversations (a above c) must be preserved, proving the reorder
+    // moves only the changed entry. Distinct keys force a fresh load (re-pumping the same widget
+    // type would reuse its State and skip _load).
+    final conversations = <G2dConversation>[
+      conversation('a', 'Alpha'),
+      conversation('b', 'Beta'),
+      conversation('c', 'Gamma'),
+    ];
+    Future<void> pumpPhase(
+      String key,
+      List<G2dMessage> messages,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ConversationListScreen(
+            key: ValueKey<String>(key),
+            repository: G2dConversationRepository(
+              store: G2dInMemoryConversationStore(initial: conversations),
+            ),
+            messageRepository: repo(messages),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await pumpPhase('phase1', <G2dMessage>[
+      message('m1', 'a', 'a', 2000),
+      message('m2', 'b', 'b old', 1000),
+      message('m3', 'c', 'c', 1500),
+    ]);
+    expect(
+      tester.getRect(find.text('Alpha')).top,
+      lessThan(tester.getRect(find.text('Beta')).top),
+    );
+    expect(
+      tester.getRect(find.text('Gamma')).top,
+      lessThan(tester.getRect(find.text('Beta')).top),
+    );
+
+    await pumpPhase('phase2', <G2dMessage>[
+      message('m1', 'a', 'a', 2000),
+      message('m2', 'b', 'b old', 1000),
+      message('m3', 'c', 'c', 1500),
+      message('m4', 'b', 'b new', 3000),
+    ]);
+    final double topA = tester.getRect(find.text('Alpha')).top;
+    final double topB = tester.getRect(find.text('Beta')).top;
+    final double topC = tester.getRect(find.text('Gamma')).top;
+    expect(topB, lessThan(topA)); // b now newest (3000) -> moves to the top
+    expect(topA, lessThan(topC)); // a still above c (2000 > 1500): untouched order preserved
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {
