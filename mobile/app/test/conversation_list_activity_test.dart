@@ -3311,6 +3311,67 @@ void main() {
     expect(topB, lessThan(topA)); // b now newest (3000) -> moves to the top
     expect(topA, lessThan(topC)); // a still above c (2000 > 1500): untouched order preserved
   });
+
+  testWidgets(
+      'row previews the newest outgoing message while unread counts only incoming',
+      (WidgetTester tester) async {
+    // STEP 83 presentation consistency: the newest message is OUTGOING and an older one is an
+    // unread INCOMING. The row must preview the (time,id)-selected newest body regardless of
+    // direction, while the unread badge reflects ONLY incoming-above-watermark and the outgoing
+    // newest message neither inflates it nor replaces the preview.
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[conversation('a', 'Alpha')],
+      messages: <G2dMessage>[
+        message('i1', 'a', 'older incoming', 1500, incoming: true),
+        message('o1', 'a', 'newest outgoing', 2000),
+      ],
+    );
+    expect(find.text('newest outgoing'), findsOneWidget); // preview = newest, despite outgoing
+    expect(find.text('older incoming'), findsNothing); // older message not previewed
+    expect(find.textContaining('2 messages'), findsOneWidget); // count is total
+    expect(find.byKey(const Key('conversation-time-a')), findsOneWidget);
+    expect(find.byKey(const Key('conversation-unread-a')), findsOneWidget);
+    expect(find.text('1'), findsOneWidget); // unread = the single incoming, not the outgoing
+  });
+
+  testWidgets(
+      'row preview selects the equal-timestamp message with the greatest id',
+      (WidgetTester tester) async {
+    // Ties the (createdAtMillis, id) selection contract (STEP 81) to the rendered preview: among
+    // same-timestamp messages the row must show the greatest-id one.
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[conversation('a', 'Alpha')],
+      messages: <G2dMessage>[
+        message('aaa', 'a', 'low id body', 2000),
+        message('zzz', 'a', 'high id body', 2000),
+      ],
+    );
+    expect(find.text('high id body'), findsOneWidget); // preview = greatest id on a time tie
+    expect(find.text('low id body'), findsNothing);
+  });
+
+  testWidgets(
+      'a conversation with only outgoing activity shows a preview but no unread badge',
+      (WidgetTester tester) async {
+    // Existing activity with zero unread: outgoing messages are never unread, so the row keeps
+    // its preview and count but must not show a misleading unread indicator or bold title.
+    await pumpList(
+      tester,
+      conversations: <G2dConversation>[conversation('a', 'Alpha')],
+      messages: <G2dMessage>[
+        message('o1', 'a', 'sent line', 2000),
+        message('o2', 'a', 'sent again', 3000),
+      ],
+    );
+    expect(find.text('sent again'), findsOneWidget); // newest outgoing previewed
+    expect(find.textContaining('2 messages'), findsOneWidget);
+    expect(find.byKey(const Key('conversation-unread-a')), findsNothing);
+    final Text title =
+        tester.widget(find.byKey(const Key('conversation-title-a')));
+    expect(title.style?.fontWeight, isNot(FontWeight.bold));
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {
