@@ -3167,6 +3167,40 @@ void main() {
     expect(act['a']!.unread, 0);
     expect(act['b']!.unread, 1);
   });
+
+  test('activityFor and listFor agree on the newest message for equal timestamps', () async {
+    // STEP 81 distinct property: with identical createdAtMillis, the conversation preview's
+    // selected "last" message must be the SAME message the ordered timeline places last, and
+    // tie-breaking must not change the unread count (which uses the strict watermark rule).
+    final repository = repo(<G2dMessage>[
+      message('mmm', 'a', 'middle id', 1000),
+      message('aaa', 'a', 'lowest id', 1000),
+      message('zzz', 'a', 'highest id', 1000),
+    ]);
+    final ordered = await repository.listFor('a');
+    final activity = await repository.activityFor(<String>['a']);
+
+    // Both treat the highest id as the newest among equal timestamps.
+    expect(ordered.last.id, 'zzz');
+    expect(activity['a']!.last!.id, 'zzz');
+    // The activity preview message and its timestamp match the final timeline item.
+    expect(activity['a']!.last!.id, ordered.last.id);
+    expect(activity['a']!.last!.createdAtMillis, ordered.last.createdAtMillis);
+    expect(activity['a']!.last!.body, 'highest id');
+
+    // Tie-breaking does not drop either equal-timestamp incoming message from unread.
+    final mixed = repo(<G2dMessage>[
+      message('b2', 'a', 'second', 2000, incoming: true),
+      message('b1', 'a', 'first', 2000, incoming: true),
+      message('b0', 'a', 'seen', 1000, incoming: true),
+    ]);
+    final mixedActivity = await mixed.activityFor(
+      <String>['a'],
+      lastReadMillis: <String, int>{'a': 1000},
+    );
+    expect(mixedActivity['a']!.last!.id, 'b2'); // highest id among the 2000s
+    expect(mixedActivity['a']!.unread, 2); // both @2000 > 1000; tie-break keeps both unread
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {
