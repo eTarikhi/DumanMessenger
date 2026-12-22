@@ -2993,6 +2993,47 @@ void main() {
     expect(find.text('A-only message'), findsNothing);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+      'detail timeline renders out-of-order arrivals in ascending timestamp order',
+      (WidgetTester tester) async {
+    // STEP 76 rendered-order contract: messages persisted in an arrival order that differs from
+    // their createdAtMillis must render top-to-bottom in ascending (createdAtMillis, id) order,
+    // and the newest message is the final item the detail opens at and marks read to.
+    final convRepo = G2dConversationRepository(
+      store: G2dInMemoryConversationStore(
+        initial: <G2dConversation>[conversation('a', 'Alpha')],
+      ),
+    );
+    final msgRepo = repo(<G2dMessage>[
+      message('early', 'a', 'newest content', 3000), // arrived first, newest time
+      message('middle', 'a', 'middle content', 2000),
+      message('late', 'a', 'oldest content', 1000), // arrived last, oldest time
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: convRepo,
+          messageRepository: msgRepo,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final double topLate = tester.getTopLeft(find.byKey(const Key('message-late'))).dy;
+    final double topMiddle =
+        tester.getTopLeft(find.byKey(const Key('message-middle'))).dy;
+    final double topEarly =
+        tester.getTopLeft(find.byKey(const Key('message-early'))).dy;
+    expect(topLate, lessThan(topMiddle));
+    expect(topMiddle, lessThan(topEarly));
+
+    // The newest message (early@3000) is present and the read watermark advanced to it.
+    expect(find.text('newest content'), findsOneWidget);
+    expect((await convRepo.findById('a'))!.lastReadMillis, 3000);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {

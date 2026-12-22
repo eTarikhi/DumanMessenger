@@ -528,6 +528,32 @@ void main() {
     expect(a.single.body, 'belongs to A');
     expect(await repository.listFor('convb'), isEmpty);
   });
+
+  test('listFor orders equal timestamps by ascending id, stable across reload', () async {
+    // STEP 76 equal-timestamp ordering: with identical createdAtMillis the (createdAtMillis, id)
+    // contract must yield ascending id order regardless of insertion order, and it must be stable
+    // across a reload (a fresh repository over the same store).
+    final store = G2dInMemoryMessageStore();
+    final repository = G2dMessageRepository(store: store);
+    for (final String id in <String>['zzz', 'aaa', 'mmm']) {
+      await repository.insert(G2dMessage(
+        id: id,
+        conversationId: 'conv01',
+        body: 'body $id',
+        createdAtMillis: 1000,
+        localStatus: G2dMessageLocalStatus.storedLocally,
+      ));
+    }
+    expect(
+      (await repository.listFor('conv01')).map((G2dMessage m) => m.id).toList(),
+      <String>['aaa', 'mmm', 'zzz'],
+    );
+    final reopened = G2dMessageRepository(store: store);
+    expect(
+      (await reopened.listFor('conv01')).map((G2dMessage m) => m.id).toList(),
+      <String>['aaa', 'mmm', 'zzz'],
+    );
+  });
 }
 
 /// A message store that authenticates reads and refuses every write, so the purge
