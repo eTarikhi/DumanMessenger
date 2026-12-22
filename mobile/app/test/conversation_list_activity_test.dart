@@ -3079,6 +3079,94 @@ void main() {
     expect(rTwo['a']!.unread, 0);
     expect(rTwo['b']!.unread, 1);
   });
+
+  // --- read-state persistence-to-activity integration (STEP 80) --------------
+
+  test(
+      'read watermark survives repository reconstruction and drives consistent unread',
+      () async {
+    // markRead -> persisted -> a FRESH repository over the same store (process-restart proxy)
+    // -> activityFor consumes the reloaded watermark and produces the same read/unread result.
+    final convStore = G2dInMemoryConversationStore(
+      initial: <G2dConversation>[
+        conversation('a', 'Alpha'),
+        conversation('b', 'Beta'),
+      ],
+    );
+    final msgRepo = repo(<G2dMessage>[
+      message('a1', 'a', 'seen incoming', 1500, incoming: true),
+      message('a2', 'a', 'seen outgoing', 1800),
+      message('b1', 'b', 'b incoming', 1600, incoming: true),
+    ]);
+    await G2dConversationRepository(store: convStore).markRead('a', 1800);
+
+    final reloaded = await G2dConversationRepository(store: convStore).list();
+    final watermarks = <String, int>{
+      for (final G2dConversation c in reloaded) c.id: c.lastReadMillis,
+    };
+    expect(watermarks['a'], 1800); // persisted watermark survived reconstruction
+    expect(watermarks['b'], 1000); // B untouched
+
+    final act = await msgRepo.activityFor(
+      <String>['a', 'b'],
+      lastReadMillis: watermarks,
+    );
+    expect(act['a']!.unread, 0); // a1@1500 <= 1800 read; a2 outgoing
+    expect(act['b']!.unread, 1); // b1@1600 > 1000 unread
+  });
+
+  test(
+      'a newer inbound after the watermark stays unread across reconstruction', () async {
+    final convStore = G2dInMemoryConversationStore(
+      initial: <G2dConversation>[conversation('a', 'Alpha')],
+    );
+    final msgRepo = repo(<G2dMessage>[
+      message('a1', 'a', 'first', 1000, incoming: true),
+    ]);
+    final convRepo = G2dConversationRepository(store: convStore);
+    await convRepo.markRead('a', 1000); // read up to a1
+    await msgRepo.insert(message('a2', 'a', 'newer inbound', 2000, incoming: true));
+
+    final reloaded = await G2dConversationRepository(store: convStore).list();
+    final watermarks = <String, int>{
+      for (final G2dConversation c in reloaded) c.id: c.lastReadMillis,
+    };
+    expect(watermarks['a'], 1000); // watermark unchanged by the later inbound
+    final act = await msgRepo.activityFor(
+      <String>['a'],
+      lastReadMillis: watermarks,
+    );
+    expect(act['a']!.count, 2);
+    expect(act['a']!.unread, 1); // a2@2000 > 1000 -> still unread after reconstruction
+  });
+
+  test(
+      'reconstruction preserves per-conversation read state independently', () async {
+    final convStore = G2dInMemoryConversationStore(
+      initial: <G2dConversation>[
+        conversation('a', 'Alpha'),
+        conversation('b', 'Beta'),
+      ],
+    );
+    final msgRepo = repo(<G2dMessage>[
+      message('a1', 'a', 'a incoming', 2000, incoming: true),
+      message('b1', 'b', 'b incoming', 2000, incoming: true),
+    ]);
+    await G2dConversationRepository(store: convStore).markRead('a', 2000);
+
+    final reloaded = await G2dConversationRepository(store: convStore).list();
+    final watermarks = <String, int>{
+      for (final G2dConversation c in reloaded) c.id: c.lastReadMillis,
+    };
+    expect(watermarks['a'], 2000);
+    expect(watermarks['b'], 1000); // B's watermark untouched by A's read, even post-restart
+    final act = await msgRepo.activityFor(
+      <String>['a', 'b'],
+      lastReadMillis: watermarks,
+    );
+    expect(act['a']!.unread, 0);
+    expect(act['b']!.unread, 1);
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {
