@@ -88,6 +88,29 @@ class _FlakyStore implements G2dMessageStore {
   }
 }
 
+/// A [G2dMessageStore] whose [save] can be held pending via [gate], so an inbound
+/// persistence can be observed straddling a delivery disposal (STEP 87).
+class _GatedSaveStore implements G2dMessageStore {
+  _GatedSaveStore();
+  List<G2dMessage> backing = <G2dMessage>[];
+  Completer<void>? gate;
+
+  @override
+  String get storeKind => 'gated';
+  @override
+  bool get isPersistent => false;
+  @override
+  Future<List<G2dMessage>> load() async => List<G2dMessage>.of(backing);
+  @override
+  Future<void> save(List<G2dMessage> messages) async {
+    final Completer<void>? g = gate;
+    if (g != null) {
+      await g.future;
+    }
+    backing = List<G2dMessage>.of(messages);
+  }
+}
+
 /// Minimal controllable [G2cBleApi] for exercising the production bridge.
 class _FakeBleApi implements G2cBleApi {
   _FakeBleApi();
@@ -649,6 +672,71 @@ void main() {
       final all = await r.listFor('c1');
       expect(all.where((m) => m.id == 'post').length, 0); // not persisted after dispose
       expect(all.where((m) => m.id == 'pre').length, 1); // earlier one remains
+    });
+
+    test('an in-flight receiveRemote persists after dispose but is not acked or notified',
+        () async {
+      // STEP 87 boundary: _onInbound awaits repository.receiveRemote (222) and only checks
+      // _disposed/generation AFTER that await (226). Cancelling the subscription stops NEW
+      // events, but an already-started persistence still commits; the post-await guard then
+      // suppresses the ack and the notification. So: persisted == true, ack == none, notify == 0.
+      final store = _GatedSaveStore();
+      final r = G2dMessageRepository(store: store);
+      final t = _FakeTransport();
+      final d = G2dMessageDelivery(repository: r, transport: t, conversationId: 'c1')..start();
+      addTearDown(() async {
+        await t.shutDown();
+      });
+      int notifications = 0;
+      d.addListener(() => notifications += 1);
+
+      store.gate = Completer<void>(); // hold the save pending
+      t.deliver(G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'race1', conversationId: 'c1', body: 'in flight'));
+      await _drain(); // _onInbound reaches the gated save (receiveRemote pending)
+
+      d.dispose(); // dispose WHILE persistence is in flight
+
+      store.gate!.complete(); // the persistence that already started now commits
+      await _drain();
+
+      expect(store.backing.where((m) => m.id == 'race1').length, 1); // persisted
+      expect(t.acksSent().where((a) => a.messageId == 'race1').isEmpty, isTrue); // not acked
+      expect(notifications, 0); // no post-disposal notification
+    });
+
+    test('a late-persisted inbound is not duplicated by a reopened delivery instance',
+        () async {
+      // Cross-instance isolation (STEP 87): after a disposed delivery late-persists a message,
+      // a NEW delivery for the same conversation receiving the SAME id dedups to one row and,
+      // being live, acknowledges it. No duplicate insert, no double row.
+      final store = _GatedSaveStore();
+      final r = G2dMessageRepository(store: store);
+      final t = _FakeTransport();
+      final d1 = G2dMessageDelivery(repository: r, transport: t, conversationId: 'c1')..start();
+      addTearDown(() async {
+        await t.shutDown();
+      });
+      store.gate = Completer<void>();
+      t.deliver(G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'dup1', conversationId: 'c1', body: 'x'));
+      await _drain();
+      d1.dispose();
+      store.gate!.complete();
+      await _drain();
+      expect(store.backing.where((m) => m.id == 'dup1').length, 1);
+      expect(t.acksSent().where((a) => a.messageId == 'dup1').isEmpty, isTrue);
+
+      final d2 =
+          G2dMessageDelivery(repository: r, transport: t, conversationId: 'c1')..start();
+      addTearDown(() {
+        d2.dispose();
+      });
+      t.deliver(G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'dup1', conversationId: 'c1', body: 'x'));
+      await _drain();
+      expect(store.backing.where((m) => m.id == 'dup1').length, 1); // still one row (dedup)
+      expect(t.acksSent().where((a) => a.messageId == 'dup1').length, 1); // live instance acks
     });
   });
 
