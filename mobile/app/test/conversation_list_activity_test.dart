@@ -3034,6 +3034,51 @@ void main() {
     expect((await convRepo.findById('a'))!.lastReadMillis, 3000);
     expect(tester.takeException(), isNull);
   });
+
+  test(
+      'a same-millisecond late inbound is treated as read; one millisecond later is unread',
+      () async {
+    // STEP 77 inclusive-watermark boundary. Unread requires createdAtMillis STRICTLY greater
+    // than the read watermark (activityFor: message.incoming && createdAtMillis > watermark),
+    // and markRead sets the watermark to messages.last.createdAtMillis. So an inbound stamped in
+    // the SAME millisecond as the watermark is treated as already read, while one millisecond
+    // later is unread. Strict > is the correct choice: a >= rule would wrongly re-flag the very
+    // message whose time set the watermark. The boundary is per-conversation.
+    const int watermark = 1000;
+
+    final sameMs = repo(<G2dMessage>[
+      message('m1', 'a', 'seen', 1000, incoming: true),
+      message('m2', 'a', 'same millisecond', 1000, incoming: true),
+    ]);
+    final rSame = await sameMs.activityFor(
+      <String>['a'],
+      lastReadMillis: <String, int>{'a': watermark},
+    );
+    expect(rSame['a']!.count, 2);
+    expect(rSame['a']!.unread, 0); // m2 at == watermark is not > it -> read (documented boundary)
+
+    final laterMs = repo(<G2dMessage>[
+      message('m1', 'a', 'seen', 1000, incoming: true),
+      message('m2', 'a', 'one ms later', 1001, incoming: true),
+    ]);
+    final rLater = await laterMs.activityFor(
+      <String>['a'],
+      lastReadMillis: <String, int>{'a': watermark},
+    );
+    expect(rLater['a']!.unread, 1); // m2 at watermark+1 -> unread
+
+    // Per-conversation: A's equal-ms inbound stays read while B's later inbound is unread.
+    final two = repo(<G2dMessage>[
+      message('a1', 'a', 'a same ms', 1000, incoming: true),
+      message('b1', 'b', 'b later', 1001, incoming: true),
+    ]);
+    final rTwo = await two.activityFor(
+      <String>['a', 'b'],
+      lastReadMillis: <String, int>{'a': 1000, 'b': 1000},
+    );
+    expect(rTwo['a']!.unread, 0);
+    expect(rTwo['b']!.unread, 1);
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {
