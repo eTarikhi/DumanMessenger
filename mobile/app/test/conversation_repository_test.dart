@@ -201,4 +201,94 @@ void main() {
 
     expect(await repository.list(), <G2dConversation>[second]);
   });
+
+  // --- read-watermark monotonicity (STEP 78) ---------------------------------
+
+  test('markRead never moves the watermark backwards and skips equal updates', () async {
+    // Repository-level (not just the model clamp): an older timestamp after a newer one must
+    // not regress the persisted watermark, and an equal timestamp is a no-op.
+    final repository = repositoryOver(G2dInMemoryConversationStore());
+    final G2dConversation a = await repository.create('A');
+
+    await repository.markRead(a.id, 5000);
+    expect((await repository.findById(a.id))!.lastReadMillis, 5000);
+
+    await repository.markRead(a.id, 2000); // older -> ignored
+    expect((await repository.findById(a.id))!.lastReadMillis, 5000);
+
+    await repository.markRead(a.id, 5000); // equal -> no-op
+    expect((await repository.findById(a.id))!.lastReadMillis, 5000);
+  });
+
+  test('interleaved markRead calls commit a monotonic watermark', () async {
+    // Within the single-instance serialized contract, markRead reads the committed state inside
+    // the critical section, so an older call issued after a newer one cannot regress the result.
+    final repository = repositoryOver(G2dInMemoryConversationStore());
+    final G2dConversation a = await repository.create('A');
+
+    final Future<void> newer = repository.markRead(a.id, 7000);
+    final Future<void> older = repository.markRead(a.id, 3000);
+    await Future.wait<void>(<Future<void>>[older, newer]);
+
+    expect((await repository.findById(a.id))!.lastReadMillis, 7000);
+
+    // A later older call still cannot lower it.
+    await repository.markRead(a.id, 1000);
+    expect((await repository.findById(a.id))!.lastReadMillis, 7000);
+  });
+
+  test('a failed markRead persistence does not advance the watermark; a later valid one does',
+      () async {
+    // A save failure must not report success or leave a half-advanced watermark; the next valid
+    // update applies cleanly against the unchanged store.
+    final store = _FailingSaveConversationStore(
+      <G2dConversation>[
+        G2dConversation(
+          id: 'a',
+          title: 'A',
+          createdAtMillis: 1000,
+          lastActivityMillis: 1000,
+        ),
+      ],
+      1,
+    );
+    final repository = G2dConversationRepository(store: store);
+
+    await expectLater(
+      repository.markRead('a', 5000),
+      throwsA(isA<StateError>()),
+    );
+    expect((await repository.findById('a'))!.lastReadMillis, 1000); // unchanged after failure
+
+    await repository.markRead('a', 6000); // store now accepts the write
+    expect((await repository.findById('a'))!.lastReadMillis, 6000);
+  });
+}
+
+/// Conversation store that fails its first [save] so the markRead persistence-failure path can
+/// be observed without pretending the store is healthy.
+class _FailingSaveConversationStore implements G2dConversationStore {
+  _FailingSaveConversationStore(this._conversations, this.failuresRemaining);
+
+  List<G2dConversation> _conversations;
+  int failuresRemaining;
+
+  @override
+  String get storeKind => 'failing-save';
+
+  @override
+  bool get isPersistent => true;
+
+  @override
+  Future<List<G2dConversation>> load() async =>
+      List<G2dConversation>.unmodifiable(_conversations);
+
+  @override
+  Future<void> save(List<G2dConversation> conversations) async {
+    if (failuresRemaining > 0) {
+      failuresRemaining -= 1;
+      throw StateError('the conversation store refused the write');
+    }
+    _conversations = <G2dConversation>[...conversations];
+  }
 }
