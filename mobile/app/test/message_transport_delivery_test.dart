@@ -613,6 +613,43 @@ void main() {
       await _drain();
       expect((await repo.listFor('c1')).where((m) => m.id == 'ackfail').length, 1);
     });
+
+    test('a second start() does not create a duplicate inbound subscription', () async {
+      // STEP 86 ownership invariant: start() is guarded (g2d_message_delivery.dart 66) so
+      // re-calling it never double-subscribes. A duplicate subscription would run _onInbound
+      // twice and emit a SECOND ack for the same message (persistence dedups by id, so the ack
+      // count is the discriminator).
+      delivery.start(); // already started in setUp; this must be a no-op
+      transport.deliver(G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'once', conversationId: 'c1', body: 'single'));
+      await _drain();
+      expect((await repo.listFor('c1')).where((m) => m.id == 'once').length, 1);
+      expect(transport.acksSent().where((a) => a.messageId == 'once').length, 1);
+    });
+
+    test('disposing the delivery cancels its inbound subscription', () async {
+      // STEP 86 ownership invariant: after dispose() the transport subscription is cancelled
+      // (g2d_message_delivery.dart 283), so a later inbound frame on the same transport is NOT
+      // persisted. Uses its own delivery/transport so the shared tearDown never double-disposes.
+      final r = G2dMessageRepository(store: G2dInMemoryMessageStore());
+      final t = _FakeTransport();
+      final d =
+          G2dMessageDelivery(repository: r, transport: t, conversationId: 'c1')..start();
+      addTearDown(() async {
+        await t.shutDown();
+      });
+      t.deliver(G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'pre', conversationId: 'c1', body: 'before dispose'));
+      await _drain();
+      expect((await r.listFor('c1')).where((m) => m.id == 'pre').length, 1);
+      d.dispose(); // cancels _inboundSub
+      t.deliver(G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'post', conversationId: 'c1', body: 'after dispose'));
+      await _drain();
+      final all = await r.listFor('c1');
+      expect(all.where((m) => m.id == 'post').length, 0); // not persisted after dispose
+      expect(all.where((m) => m.id == 'pre').length, 1); // earlier one remains
+    });
   });
 
   // -------------------------------------------------------------------------
