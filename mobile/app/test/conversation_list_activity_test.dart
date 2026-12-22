@@ -1755,6 +1755,110 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets(
+      'tapping the new-message pill advances the read watermark so the inbox badge clears on return',
+      (WidgetTester tester) async {
+    // STEP 69 regression. The new-messages pill is dismissed by _showLatest, which relies on the
+    // synchronous scroll notification from jumpTo to run _onScroll's markRead. This test pins the
+    // CONSEQUENCE, not just the dismissal: after tapping the pill the conversation's read watermark
+    // must have advanced past the inbound, so returning to the inbox shows no unread badge. It
+    // FAILS if the pill-tap path does not mark the conversation read (watermark would stay behind
+    // the inbound and the badge would remain). Test-only; no production behavior is changed.
+    final convRepo = G2dConversationRepository(
+      store: G2dInMemoryConversationStore(
+        initial: <G2dConversation>[conversation('a', 'Alpha')],
+      ),
+    );
+    final msgs = <G2dMessage>[
+      for (var i = 0; i < 30; i++) message('m$i', 'a', 'body $i', 1000 + i),
+    ];
+    final msgRepo = repo(msgs);
+    final transport = _StreamTransport();
+    // Deterministic inbound arrival time, well after the seeded history (which ends at 1029), so
+    // the inbound is unambiguously the newest message with no wall-clock dependence.
+    final delivery = G2dMessageDelivery(
+      repository: msgRepo,
+      transport: transport,
+      conversationId: 'a',
+      nowMillis: () => 5000,
+    );
+    delivery.start();
+    addTearDown(() async {
+      await transport.close();
+      delivery.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        initialRoute: AppRoutes.conversations,
+        routes: <String, WidgetBuilder>{
+          AppRoutes.conversations: (_) => ConversationListScreen(
+                repository: convRepo,
+                messageRepository: msgRepo,
+              ),
+          AppRoutes.conversationDetail: (BuildContext context) {
+            final String id =
+                ModalRoute.of(context)!.settings.arguments! as String;
+            return ConversationDetailScreen(
+              conversationId: id,
+              conversationRepository: convRepo,
+              messageRepository: msgRepo,
+              delivery: delivery,
+            );
+          },
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // No unread badge yet: the seeded messages are outgoing and never count as unread.
+    expect(find.byKey(const Key('conversation-unread-a')), findsNothing);
+
+    // Open the thread; the initial load lands at the bottom and marks the seeded newest read.
+    await tester.tap(find.text('Alpha'));
+    await tester.pumpAndSettle();
+    expect(find.text('body 29'), findsOneWidget);
+    expect(find.byKey(const Key('new-messages-indicator')), findsNothing);
+    expect((await convRepo.findById('a'))!.lastReadMillis, 1029);
+
+    // Scroll up into history so the user is no longer following the bottom. The detail route's
+    // ListView is the topmost (last) one; the list route beneath stays mounted but is not the
+    // scroll target.
+    await tester.drag(find.byType(ListView).last, const Offset(0, 2000));
+    await tester.pumpAndSettle();
+    expect(find.text('body 29'), findsNothing);
+
+    // A genuinely new inbound arrives while reading history: the pill appears, the view is not
+    // yanked down, and the watermark has NOT advanced (the inbound is genuinely unread).
+    transport.emitInbound(
+      G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'in1',
+        conversationId: 'a',
+        body: 'arrived while reading',
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('new-messages-indicator')), findsOneWidget);
+    expect(find.text('1 new message'), findsOneWidget);
+    expect(find.text('arrived while reading'), findsNothing);
+    expect((await convRepo.findById('a'))!.lastReadMillis, 1029);
+
+    // Tap the pill: jump to the newest message, dismiss the pill, and — the point of this test —
+    // advance the read watermark to the inbound's arrival time.
+    await tester.tap(find.byKey(const Key('new-messages-indicator')));
+    await tester.pumpAndSettle();
+    expect(find.text('arrived while reading'), findsOneWidget);
+    expect(find.byKey(const Key('new-messages-indicator')), findsNothing);
+    expect((await convRepo.findById('a'))!.lastReadMillis, 5000);
+
+    // Return to the inbox: the unread badge is gone because the pill-tap marked the conversation
+    // read up to the inbound. Without that markRead the badge would still be present.
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('conversation-unread-a')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   // --- async lifecycle & load-race resilience (STEP 29) ----------------------
 
   Future<void> pumpDetailWithStore(
