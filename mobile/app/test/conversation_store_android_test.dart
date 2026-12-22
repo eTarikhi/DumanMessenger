@@ -146,4 +146,62 @@ void main() {
     expect(platform.storedConversations, isNotNull);
     expect(tester.takeException(), isNull);
   });
+
+  // --- read-watermark serialization & legacy compatibility (STEP 79) ---------
+
+  test('a non-default read watermark round-trips exactly with other fields intact',
+      () async {
+    final store = buildStore();
+    final conversations = <G2dConversation>[
+      G2dConversation(
+        id: 'aa11',
+        title: 'First',
+        createdAtMillis: 10,
+        lastActivityMillis: 50,
+        lastReadMillis: 30, // distinct from both creation and activity
+      ),
+    ];
+
+    await store.save(conversations);
+    final loaded = await store.load();
+
+    expect(loaded.single.id, 'aa11');
+    expect(loaded.single.lastReadMillis, 30); // watermark preserved
+    expect(loaded.single.lastActivityMillis, 50); // other fields unaffected
+    expect(loaded.single.createdAtMillis, 10);
+    expect(loaded, conversations);
+  });
+
+  test('a stored record without lastReadMillis decodes to fully read (legacy)', () async {
+    final store = buildStore();
+    platform.storedConversations =
+        '{"version":1,"conversations":[{"version":1,"id":"aa11","title":"First","createdAtMillis":10,"lastActivityMillis":50}]}';
+
+    final loaded = await store.load();
+
+    // Absent watermark -> defaults to last activity, so nothing is unread (documented contract).
+    expect(loaded.single.lastReadMillis, 50);
+  });
+
+  test('a stored record with a negative watermark fails the whole document (all-or-nothing)',
+      () async {
+    final store = buildStore();
+    platform.storedConversations =
+        '{"version":1,"conversations":[{"version":1,"id":"aa11","title":"First","createdAtMillis":10,"lastActivityMillis":50,"lastReadMillis":-5}]}';
+
+    // A watermark before creation violates the model invariant; the decoder refuses the whole
+    // document rather than returning a partial or misleading list.
+    await expectLater(store.load(), throwsA(isA<G2dConversationException>()));
+    expect(platform.storedConversations, contains('"lastReadMillis":-5'));
+  });
+
+  test('a stored record with a non-integer watermark falls back to fully read', () async {
+    final store = buildStore();
+    platform.storedConversations =
+        '{"version":1,"conversations":[{"version":1,"id":"aa11","title":"First","createdAtMillis":10,"lastActivityMillis":50,"lastReadMillis":"oops"}]}';
+
+    // A non-integer watermark is treated as absent (legacy default), consistent with the model.
+    final loaded = await store.load();
+    expect(loaded.single.lastReadMillis, 50);
+  });
 }
