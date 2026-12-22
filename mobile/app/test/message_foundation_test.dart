@@ -491,6 +491,43 @@ void main() {
     expect(await messageRepository.listFor('conv01'), isEmpty);
     expect(tester.takeException(), isNull);
   });
+
+  test('receiveRemote rejects the same message id reused in a different conversation',
+      () async {
+    // STEP 75 cross-conversation identity isolation: a message id is globally unique. An
+    // inbound that reuses an id already owned by another conversation is a conflict, never a
+    // silent overwrite or a cross-conversation insert.
+    final repository = memoryRepository();
+    final G2dMessage inA = G2dMessage(
+      id: 'shared01',
+      conversationId: 'conva',
+      body: 'belongs to A',
+      createdAtMillis: 1000,
+      localStatus: G2dMessageLocalStatus.storedLocally,
+      incoming: true,
+    );
+    expect(await repository.receiveRemote(inA), G2dReceiveOutcome.stored);
+
+    final G2dMessage sameIdOtherConversation = G2dMessage(
+      id: 'shared01',
+      conversationId: 'convb',
+      body: 'belongs to A',
+      createdAtMillis: 1000,
+      localStatus: G2dMessageLocalStatus.storedLocally,
+      incoming: true,
+    );
+    expect(
+      await repository.receiveRemote(sameIdOtherConversation),
+      G2dReceiveOutcome.conflict,
+    );
+
+    // The original stays in A untouched, and nothing was inserted into B.
+    final List<G2dMessage> a = await repository.listFor('conva');
+    expect(a, hasLength(1));
+    expect(a.single.conversationId, 'conva');
+    expect(a.single.body, 'belongs to A');
+    expect(await repository.listFor('convb'), isEmpty);
+  });
 }
 
 /// A message store that authenticates reads and refuses every write, so the purge

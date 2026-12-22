@@ -2880,6 +2880,119 @@ void main() {
     expect(find.byKey(const Key('conversation-search-degraded')), findsNothing);
     expect(tester.takeException(), isNull);
   });
+
+  // --- cross-conversation isolation (STEP 75) --------------------------------
+
+  test(
+      'reading one conversation leaves another conversation watermark and unread unchanged',
+      () async {
+    // markRead is scoped to the given conversation id, so advancing A must not move B's
+    // watermark or change B's derived unread/activity.
+    final convRepo = G2dConversationRepository(
+      store: G2dInMemoryConversationStore(
+        initial: <G2dConversation>[
+          conversation('a', 'Alpha'),
+          conversation('b', 'Beta'),
+        ],
+      ),
+    );
+    final msgRepo = repo(<G2dMessage>[
+      message('a1', 'a', 'alpha incoming', 2000, incoming: true),
+      message('b1', 'b', 'beta incoming', 3000, incoming: true),
+    ]);
+    Future<Map<String, int>> watermarks() async {
+      final List<G2dConversation> all = await convRepo.list();
+      return <String, int>{
+        for (final G2dConversation c in all) c.id: c.lastReadMillis,
+      };
+    }
+
+    final Map<String, int> before = await watermarks();
+    expect(before['a'], 1000);
+    expect(before['b'], 1000);
+    final beforeActivity =
+        await msgRepo.activityFor(<String>['a', 'b'], lastReadMillis: before);
+    expect(beforeActivity['a']!.unread, 1);
+    expect(beforeActivity['b']!.unread, 1);
+
+    await convRepo.markRead('a', 2000);
+
+    final Map<String, int> after = await watermarks();
+    expect(after['a'], 2000); // A advanced to the read point
+    expect(after['b'], 1000); // B untouched
+    final afterActivity =
+        await msgRepo.activityFor(<String>['a', 'b'], lastReadMillis: after);
+    expect(afterActivity['a']!.unread, 0); // A now read
+    expect(afterActivity['b']!.unread, 1); // B still unread
+
+    final bRecord = await convRepo.findById('b');
+    expect(bRecord!.lastReadMillis, 1000);
+    expect(bRecord.lastActivityMillis, 1000);
+  });
+
+  testWidgets(
+      'a delayed load from a previous conversation does not leak into the next one',
+      (WidgetTester tester) async {
+    // Navigation-race isolation. Opening conversation A, navigating to B before A's load
+    // resolves, then completing A's load afterwards must never place A's messages in B's UI:
+    // each conversation is an independent per-route State and its stale load is discarded.
+    final store = _RaceMessageStore()
+      ..backing = <G2dMessage>[
+        message('a1', 'conva', 'A-only message', 2000),
+        message('b1', 'convb', 'B-only message', 3000),
+      ]
+      ..gate = true;
+    final repository = G2dMessageRepository(store: store);
+    final convRepo = G2dConversationRepository(
+      store: G2dInMemoryConversationStore(
+        initial: <G2dConversation>[
+          conversation('conva', 'Alpha'),
+          conversation('convb', 'Beta'),
+        ],
+      ),
+    );
+
+    // Open A; its list read is held by the gate.
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          key: const ValueKey<String>('conva'),
+          conversationId: 'conva',
+          conversationRepository: convRepo,
+          messageRepository: repository,
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(store.pending.length, 1);
+
+    // Navigate to B before A resolves (this disposes A's State); B's read is then held too.
+    // A distinct key forces a fresh per-route State, mirroring real Navigator.pushNamed
+    // navigation (a same-type home without a key would otherwise reuse the State).
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          key: const ValueKey<String>('convb'),
+          conversationId: 'convb',
+          conversationRepository: convRepo,
+          messageRepository: repository,
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(store.pending.length, 2);
+
+    // A's stale load resolves first with the full backing list; it must be discarded (A is gone).
+    store.pending[0].complete(store.backing);
+    await tester.pump();
+    // B's load resolves; B must show only B's message.
+    store.pending[1].complete(store.backing);
+    await tester.pumpAndSettle();
+
+    expect(find.text('B-only message'), findsOneWidget);
+    expect(find.text('A-only message'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _ControlledTransport implements G2dMessageTransport {
