@@ -738,6 +738,60 @@ void main() {
       expect(store.backing.where((m) => m.id == 'dup1').length, 1); // still one row (dedup)
       expect(t.acksSent().where((a) => a.messageId == 'dup1').length, 1); // live instance acks
     });
+
+    test('inbound is attributed to the envelope conversationId, not the delivery scope',
+        () async {
+      // STEP 88 routing: _onInbound keys the persisted message on envelope.conversationId
+      // (g2d_message_delivery.dart 213), NOT the delivery scope's conversationId (which is used
+      // only for outbound). A frame declaring conversation 'b', arriving through a scope opened
+      // for 'a', must be stored under 'b' and must NOT leak into 'a'. Attribution follows the
+      // envelope; it is not authenticated or derived from the route.
+      final r = G2dMessageRepository(store: G2dInMemoryMessageStore());
+      final t = _FakeTransport();
+      final d =
+          G2dMessageDelivery(repository: r, transport: t, conversationId: 'a')..start();
+      addTearDown(() async {
+        d.dispose();
+        await t.shutDown();
+      });
+      t.deliver(G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'x1', conversationId: 'b', body: 'belongs to b'));
+      await _drain();
+      final inA = await r.listFor('a');
+      final inB = await r.listFor('b');
+      expect(inA.where((m) => m.id == 'x1').isEmpty, isTrue); // not leaked into scope 'a'
+      expect(inB.where((m) => m.id == 'x1').length, 1); // stored under its declared 'b'
+      expect(inB.firstWhere((m) => m.id == 'x1').body, 'belongs to b');
+      // Exactly one row overall: no duplicate attribution across conversations.
+      expect(inA.length + inB.length, 1);
+    });
+
+    test('a reused message id in a different conversation conflicts and does not overwrite',
+        () async {
+      // STEP 88 dedup across conversations: ids are globally unique. 'mx' stored under 'a';
+      // a later frame reusing 'mx' but claiming 'b' is a conflict (277-283) -> 'a' untouched,
+      // 'b' not created, and the conflicting frame is NOT acknowledged (227-230).
+      final r = G2dMessageRepository(store: G2dInMemoryMessageStore());
+      final t = _FakeTransport();
+      final d =
+          G2dMessageDelivery(repository: r, transport: t, conversationId: 'a')..start();
+      addTearDown(() async {
+        d.dispose();
+        await t.shutDown();
+      });
+      t.deliver(G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'mx', conversationId: 'a', body: 'in A'));
+      await _drain();
+      t.deliver(G2dMessageEnvelopeCodec.encodeMessage(
+        messageId: 'mx', conversationId: 'b', body: 'misattributed into B'));
+      await _drain();
+      final inA = await r.listFor('a');
+      final inB = await r.listFor('b');
+      expect(inA.where((m) => m.id == 'mx').length, 1);
+      expect(inA.firstWhere((m) => m.id == 'mx').body, 'in A'); // original untouched
+      expect(inB.where((m) => m.id == 'mx').isEmpty, isTrue); // not created in B
+      expect(t.acksSent().where((a) => a.messageId == 'mx').length, 1); // only the valid one acked
+    });
   });
 
   // -------------------------------------------------------------------------
