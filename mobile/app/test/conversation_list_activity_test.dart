@@ -1774,6 +1774,60 @@ void main() {
     disposed = true;
   });
 
+  testWidgets('a stale Retry tap on a now-live record is ignored (click-time guard)',
+      (WidgetTester tester) async {
+    // STEP 99: the render gate hides Retry for a live record, but a frame can be stale. Prove the
+    // CLICK path itself re-checks liveness: if the record became live after the button was painted,
+    // tapping it must NOT call delivery.retry again (which would reset the bounded attempt counter).
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'queued', 1000,
+          delivery: G2dDeliveryStatus.pendingTransport),
+    ]);
+    final transport = _ControlledTransport(
+        ready: true, result: G2dSendResult.accepted);
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: transport,
+      conversationId: 'a',
+      ackTimeout: const Duration(seconds: 30), // stays live awaiting ack
+    );
+    var disposed = false;
+    addTearDown(() {
+      if (!disposed) delivery.dispose();
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repository,
+          delivery: delivery,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('message-retry-m1')), findsOneWidget); // stranded -> painted
+
+    // Make the record live WITHOUT rebuilding the tree: adopt it via a direct retry (one send), so
+    // the painted button is now stale.
+    await delivery.retry('m1');
+    expect(delivery.isLive('m1'), isTrue); // now live in _pending (transportAccepted, ack timer)
+    final callsAfterAdopt = transport.sendCalls; // 1 send already happened (the direct retry)
+
+    // A real tap on the stale button must be ignored by the click-time isLive re-check.
+    await tester.tap(find.byKey(const Key('message-retry-m1')));
+    await tester.pump(); // process the tap's _retryMessage start (no settle, tree not rebuilt yet)
+    expect(transport.sendCalls, callsAfterAdopt); // unchanged: the stale press was a no-op
+    final m = (await repository.listFor('a')).firstWhere((x) => x.id == 'm1');
+    expect(m.deliveryStatus, G2dDeliveryStatus.transportAccepted); // not re-driven/reset
+    delivery.dispose();
+    disposed = true;
+  });
+
   testWidgets('detail screen opens scrolled to the newest message',
       (WidgetTester tester) async {
     final msgs = <G2dMessage>[

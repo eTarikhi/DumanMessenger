@@ -351,6 +351,11 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
   Future<void> _retryMessage(G2dMessage message) async {
     final G2dMessageDelivery? delivery = widget.delivery;
     if (delivery == null || _busy) return;
+    // Re-check liveness at CLICK time, not only at render. If the record became live after the
+    // button was painted (a stale frame), delivery.retry() would reset its bounded attempt counter,
+    // so ignore the press. This makes the attempt-cap guard hold against an actual click, closing
+    // the render-vs-click gap; a stranded record (not live) still retries normally.
+    if (delivery.isLive(message.id)) return;
     setState(() => _busy = true);
     String outcome;
     try {
