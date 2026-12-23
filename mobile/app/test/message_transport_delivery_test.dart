@@ -504,6 +504,70 @@ void main() {
       expect(m.deliveryStatus, G2dDeliveryStatus.failed);
       expect(transport.sent, isEmpty); // nothing was submitted
     });
+
+    test('outbound envelope is attributed to the delivery conversation', () async {
+      // STEP 89: the "records the stable id" test above asserts the outbound envelope's
+      // messageId but never its conversationId. Pin the attribution source: the envelope must
+      // carry the delivery's route-derived, final conversationId — not a mutable UI value.
+      final stored = await delivery.send('route attribution');
+      expect(transport.sent.length, 1);
+      final env = G2dMessageEnvelopeCodec.decode(transport.sent.single);
+      expect(env.isMessage, isTrue);
+      expect(env.conversationId, 'c1');
+      expect(env.messageId, stored.id);
+    });
+
+    test('two scopes attribute outbound envelopes to their own conversation, not each other',
+        () async {
+      // STEP 89 isolation: opening conversation B must not reuse A's route attribution or
+      // pending message identity. Each delivery carries its own final conversationId and its
+      // own pending map, so each outbound envelope is attributed to its owning scope.
+      final r = G2dMessageRepository(store: G2dInMemoryMessageStore());
+      final tA = _FakeTransport();
+      final tB = _FakeTransport();
+      final dA =
+          G2dMessageDelivery(repository: r, transport: tA, conversationId: 'a')..start();
+      final dB =
+          G2dMessageDelivery(repository: r, transport: tB, conversationId: 'b')..start();
+      addTearDown(() async {
+        dA.dispose();
+        dB.dispose();
+        await tA.shutDown();
+        await tB.shutDown();
+      });
+      final fromA = await dA.send('belongs to A');
+      final fromB = await dB.send('belongs to B');
+      expect(tA.decodedSent().single.conversationId, 'a');
+      expect(tB.decodedSent().single.conversationId, 'b');
+      // Distinct ids: B did not reuse A's pending message identity.
+      expect(fromA.id == fromB.id, isFalse);
+      // Each message stored only in its own conversation.
+      expect((await r.listFor('a')).map((m) => m.id), contains(fromA.id));
+      expect((await r.listFor('a')).map((m) => m.id), isNot(contains(fromB.id)));
+      expect((await r.listFor('b')).map((m) => m.id), contains(fromB.id));
+      expect((await r.listFor('b')).map((m) => m.id), isNot(contains(fromA.id)));
+    });
+
+    test('retry re-sends the original conversation attribution and id', () async {
+      // STEP 89: retry must preserve the original conversation on the re-sent envelope. The
+      // pending record stores the pre-encoded envelope, so a retry emits the same
+      // conversationId (and same id) — never a different conversation.
+      final r = G2dMessageRepository(store: G2dInMemoryMessageStore());
+      final t = _FakeTransport();
+      final d =
+          G2dMessageDelivery(repository: r, transport: t, conversationId: 'a')..start();
+      addTearDown(() async {
+        d.dispose();
+        await t.shutDown();
+      });
+      final stored = await d.send('retry me');
+      await d.retry(stored.id);
+      await _drain();
+      final msgs = t.decodedSent().where((e) => e.isMessage).toList();
+      expect(msgs.length, greaterThanOrEqualTo(2)); // original + retry
+      expect(msgs.every((e) => e.conversationId == 'a'), isTrue);
+      expect(msgs.every((e) => e.messageId == stored.id), isTrue);
+    });
   });
 
   // -------------------------------------------------------------------------
