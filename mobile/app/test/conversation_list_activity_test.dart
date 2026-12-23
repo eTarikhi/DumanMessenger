@@ -1684,6 +1684,64 @@ void main() {
     expect(find.byKey(const Key('message-retry-m1')), findsOneWidget);
   });
 
+  testWidgets('a stranded transportAccepted Retry tap re-sends the same id+conversation with no duplicate',
+      (WidgetTester tester) async {
+    // STEP 100: exercise the ACTUAL click path (a visible button is not enough). Tapping Retry on a
+    // stranded transportAccepted record must invoke the retry flow, emit an envelope carrying the
+    // SAME message id and conversation id, and create no second stored row.
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'handed off, ack lost', 1000,
+          delivery: G2dDeliveryStatus.transportAccepted),
+    ]);
+    final transport = _ControlledTransport(
+        ready: true, result: G2dSendResult.accepted);
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: transport,
+      conversationId: 'a',
+      ackTimeout: const Duration(seconds: 30), // stays live after the re-send
+    );
+    var disposed = false;
+    addTearDown(() {
+      if (!disposed) delivery.dispose();
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repository,
+          delivery: delivery,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('message-retry-m1')), findsOneWidget); // stranded -> button shown
+
+    await tester.tap(find.byKey(const Key('message-retry-m1'))); // exercise the action
+    await tester.pumpAndSettle();
+
+    expect(transport.sendCalls, greaterThanOrEqualTo(1)); // retry flow ran
+    final messageFrames = transport.sent
+        .map(G2dMessageEnvelopeCodec.decode)
+        .where((e) => !e.isAck)
+        .toList();
+    expect(
+      messageFrames.any((e) => e.messageId == 'm1' && e.conversationId == 'a'),
+      isTrue, // same id AND same conversation on the re-sent envelope
+    );
+    final after = await repository.listFor('a');
+    expect(after.length, 1); // no second stored message
+    expect(after.single.id, 'm1');
+    expect(tester.takeException(), isNull);
+    delivery.dispose();
+    disposed = true;
+  });
+
   testWidgets('a LIVE transportAccepted record shows no Retry (attempt-cap guard)',
       (WidgetTester tester) async {
     // A record this delivery is actively tracking (in _pending, awaiting ack) must NOT offer a
@@ -3558,6 +3616,7 @@ class _ControlledTransport implements G2dMessageTransport {
   bool ready;
   G2dSendResult result;
   int sendCalls = 0;
+  final List<Uint8List> sent = <Uint8List>[];
 
   @override
   bool get isReady => ready;
@@ -3565,6 +3624,7 @@ class _ControlledTransport implements G2dMessageTransport {
   @override
   Future<G2dSendResult> send(Uint8List envelope) async {
     sendCalls += 1;
+    sent.add(envelope);
     return result;
   }
 
