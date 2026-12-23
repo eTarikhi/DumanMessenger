@@ -328,6 +328,22 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
+  /// Whether a message may be manually retried: a failed message always can; a message stuck at
+  /// pendingTransport / transportAccepted can only when it is NOT currently live in the delivery
+  /// (i.e. abandoned by a screen close or link reset), so the UI never resets an active cycle's
+  /// bounded attempt counter and never offers a redundant press on a record already advancing.
+  static bool _isRetryable(G2dMessageDelivery delivery, G2dMessage message) {
+    return switch (message.deliveryStatus) {
+      G2dDeliveryStatus.failed => true,
+      G2dDeliveryStatus.pendingTransport ||
+      G2dDeliveryStatus.transportAccepted =>
+        !delivery.isLive(message.id),
+      G2dDeliveryStatus.none ||
+      G2dDeliveryStatus.receivedRemotelyUnverified =>
+        false,
+    };
+  }
+
   /// Re-submits an already-persisted message under its original id through the existing
   /// [G2dMessageDelivery.retry] path (bounded attempts, receiver-side dedup). Nothing new is
   /// created and the message is never removed; the transport is still unauthenticated and
@@ -516,12 +532,16 @@ class _ConversationDetailScreenState extends State<ConversationDetailScreen> {
               onDelete: _busy
                   ? null
                   : () => unawaited(_deleteMessage(message)),
-              // A failed message is the only one that can be retried, and only when a transport
-              // is wired. The retry re-uses [G2cMessageDelivery.retry], which re-sends the SAME
-              // logical id; it is bounded and never claims a secure delivery.
+              // Retry is offered when a transport is wired and: the message is failed (unchanged
+              // behavior), OR it is stuck at pendingTransport / transportAccepted but no longer
+              // live in the delivery (stranded by a screen close or link reset) so it would
+              // otherwise never recover. A live record is already advancing on its own, so its
+              // bounded attempt counter is never reset by a manual Retry press. The retry re-uses
+              // [G2dMessageDelivery.retry], which re-sends the SAME logical id; it is bounded and
+              // never claims a secure delivery.
               onRetry: (widget.delivery != null &&
                       !_busy &&
-                      message.deliveryStatus == G2dDeliveryStatus.failed)
+                      _isRetryable(widget.delivery!, message))
                   ? () => unawaited(_retryMessage(message))
                   : null,
             );
@@ -842,7 +862,7 @@ class _MessageTile extends StatelessWidget {
           ? 'Saved on this device · $clock'
           : 'Not saved · $clock',
       G2dDeliveryStatus.pendingTransport =>
-        'Saved locally · queued for transport (not yet submitted) · $clock',
+        'Saved locally · queued for transport · $clock',
       G2dDeliveryStatus.transportAccepted =>
         'Saved locally · handed to transport · awaiting app acknowledgement (unverified) · $clock',
       G2dDeliveryStatus.receivedRemotelyUnverified =>

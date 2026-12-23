@@ -929,6 +929,36 @@ void main() {
       expect(t.sent, isEmpty); // neither was ever submitted
       expect(d.pendingCount, 0);
     });
+
+    test('STEP 98: isLive reports live _pending membership for the retry gate', () async {
+      // The UI gate hides Retry for a live non-failed record and shows it once stranded. isLive is
+      // the accessor it relies on, so it must track _pending membership across the lifecycle.
+      final r = G2dMessageRepository(store: G2dInMemoryMessageStore());
+      final t = _FakeTransport(); // ready -> accepted
+      final d = G2dMessageDelivery(
+        repository: r,
+        transport: t,
+        conversationId: 'a',
+        ackTimeout: const Duration(seconds: 30), // ack timer stays armed (record stays live)
+      )..start();
+      var disposed = false;
+      addTearDown(() async {
+        if (!disposed) d.dispose();
+        await t.shutDown();
+      });
+      expect(d.isLive('never-sent'), isFalse); // unknown id is not live
+      final stored = await d.send('live awaiting ack');
+      await _drain();
+      expect(
+        (await r.listFor('a')).firstWhere((m) => m.id == stored.id).deliveryStatus,
+        G2dDeliveryStatus.transportAccepted,
+      );
+      expect(d.isLive(stored.id), isTrue); // live in _pending -> gate must hide Retry
+      d.dispose(); // abandoned: the record leaves _pending
+      disposed = true;
+      await _drain();
+      expect(d.isLive(stored.id), isFalse); // no longer live -> gate may offer stranded recovery
+    });
   });
 
   // -------------------------------------------------------------------------

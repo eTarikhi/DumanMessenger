@@ -61,6 +61,13 @@ class G2dMessageDelivery extends ChangeNotifier {
   /// Number of outbound messages currently awaiting acceptance or acknowledgement.
   int get pendingCount => _pending.length;
 
+  /// Whether [messageId] is currently owned by a live attempt/timer in THIS delivery. A persisted
+  /// pendingTransport / transportAccepted message that is NOT live here has been abandoned (screen
+  /// closed, link reset) and can be manually recovered; a live one is already advancing on its own
+  /// and must not be retried manually, so its bounded attempt counter is never reset by a Retry
+  /// press. In-memory only; adds no persisted state.
+  bool isLive(String messageId) => _pending.containsKey(messageId);
+
   /// Begins listening for inbound envelopes. Idempotent.
   void start() {
     if (_inboundSub != null || _disposed) return;

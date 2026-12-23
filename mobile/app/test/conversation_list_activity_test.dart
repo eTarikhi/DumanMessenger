@@ -1650,6 +1650,130 @@ void main() {
     expect(find.byKey(const Key('message-retry-m1')), findsNothing);
   });
 
+  // --- STEP 98: stranded pendingTransport / transportAccepted recovery --------
+
+  testWidgets('a stranded pendingTransport message offers Retry (no live record)',
+      (WidgetTester tester) async {
+    // Persisted pendingTransport but the freshly built delivery never adopted it (screen was
+    // reopened): it is stranded with no live timer, so the gate must offer Retry.
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'queued', 1000,
+          delivery: G2dDeliveryStatus.pendingTransport),
+    ]);
+    await pumpDetailWithDelivery(
+      tester,
+      repository: repository,
+      transport: _ControlledTransport(
+          ready: true, result: G2dSendResult.accepted),
+    );
+    expect(find.byKey(const Key('message-retry-m1')), findsOneWidget);
+  });
+
+  testWidgets('a stranded transportAccepted message offers Retry (no live record)',
+      (WidgetTester tester) async {
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'handed off, ack lost', 1000,
+          delivery: G2dDeliveryStatus.transportAccepted),
+    ]);
+    await pumpDetailWithDelivery(
+      tester,
+      repository: repository,
+      transport: _ControlledTransport(
+          ready: true, result: G2dSendResult.accepted),
+    );
+    expect(find.byKey(const Key('message-retry-m1')), findsOneWidget);
+  });
+
+  testWidgets('a LIVE transportAccepted record shows no Retry (attempt-cap guard)',
+      (WidgetTester tester) async {
+    // A record this delivery is actively tracking (in _pending, awaiting ack) must NOT offer a
+    // manual Retry, so a press can never reset its bounded attempt counter.
+    final repository = repo(<G2dMessage>[]);
+    final transport =
+        _ControlledTransport(ready: true, result: G2dSendResult.accepted);
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: transport,
+      conversationId: 'a',
+      ackTimeout: const Duration(seconds: 30), // stays live awaiting ack
+    );
+    var disposed = false;
+    addTearDown(() {
+      if (!disposed) delivery.dispose();
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repository,
+          delivery: delivery,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final stored = await delivery.send('live awaiting ack');
+    await tester.pumpAndSettle();
+    final m =
+        (await repository.listFor('a')).firstWhere((x) => x.id == stored.id);
+    expect(m.deliveryStatus, G2dDeliveryStatus.transportAccepted);
+    expect(delivery.isLive(stored.id), isTrue);
+    expect(find.byKey(Key('message-retry-${stored.id}')), findsNothing);
+    delivery.dispose(); // cancel the live ack timer before the framework's timer check
+    disposed = true;
+  });
+
+  testWidgets('Retry on a stranded pendingTransport re-sends the same id with no duplicate',
+      (WidgetTester tester) async {
+    // Recovery path: tapping Retry drives delivery.retry(id) -> _submitNew, which re-sends the
+    // SAME logical id. Receiver-side dedup (identity-based) means no second row is created.
+    final repository = repo(<G2dMessage>[
+      message('m1', 'a', 'queued', 1000,
+          delivery: G2dDeliveryStatus.pendingTransport),
+    ]);
+    final transport = _ControlledTransport(
+        ready: true, result: G2dSendResult.accepted);
+    final delivery = G2dMessageDelivery(
+      repository: repository,
+      transport: transport,
+      conversationId: 'a',
+      ackTimeout: const Duration(seconds: 30),
+    );
+    var disposed = false;
+    addTearDown(() {
+      if (!disposed) delivery.dispose();
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationDetailScreen(
+          conversationId: 'a',
+          conversationRepository: G2dConversationRepository(
+            store: G2dInMemoryConversationStore(
+              initial: <G2dConversation>[conversation('a', 'Alpha')],
+            ),
+          ),
+          messageRepository: repository,
+          delivery: delivery,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('message-retry-m1')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('message-retry-m1')));
+    await tester.pumpAndSettle();
+    expect(transport.sendCalls, greaterThanOrEqualTo(1)); // re-submitted
+    final after = await repository.listFor('a');
+    expect(after.length, 1); // no duplicate row
+    expect(after.single.id, 'm1'); // same id preserved
+    expect(tester.takeException(), isNull);
+    delivery.dispose(); // cancel the live ack timer before the framework's timer check
+    disposed = true;
+  });
+
   testWidgets('detail screen opens scrolled to the newest message',
       (WidgetTester tester) async {
     final msgs = <G2dMessage>[
