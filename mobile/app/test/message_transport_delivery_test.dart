@@ -155,6 +155,32 @@ class _GatedSaveStore implements G2dMessageStore {
   }
 }
 
+/// A [G2dMessageStore] that holds a [save] pending only when the saved content contains a message
+/// in [gateOn] status, so a test can straddle a disposal across a SPECIFIC status write (e.g. the
+/// pendingTransport write) while earlier saves (e.g. the initial append at status none) proceed.
+class _GatedStatusStore implements G2dMessageStore {
+  _GatedStatusStore();
+  List<G2dMessage> backing = <G2dMessage>[];
+  Completer<void>? gate;
+  G2dDeliveryStatus? gateOn;
+
+  @override
+  String get storeKind => 'gatedstatus';
+  @override
+  bool get isPersistent => false;
+  @override
+  Future<List<G2dMessage>> load() async => List<G2dMessage>.of(backing);
+  @override
+  Future<void> save(List<G2dMessage> messages) async {
+    final Completer<void>? g = gate;
+    final G2dDeliveryStatus? on = gateOn;
+    if (g != null && on != null && messages.any((m) => m.deliveryStatus == on)) {
+      await g.future;
+    }
+    backing = List<G2dMessage>.of(messages);
+  }
+}
+
 /// Minimal controllable [G2cBleApi] for exercising the production bridge.
 class _FakeBleApi implements G2cBleApi {
   _FakeBleApi();
@@ -663,14 +689,12 @@ void main() {
       expect(t.sent.length, 1); // no duplicate submission
     });
 
-    test('disposal while append is pending: continuation writes persisted status and re-inserts pending, but never submits', () async {
-      // STEP 90 FOLLOW-UP: dispose() happens while repository.append() is still awaiting. When
-      // append resolves, _submitNew runs with NO _disposed guard before _safeMark / _pending
-      // insertion, so it (a) persists a pendingTransport status to the (independent) repository
-      // and (b) re-inserts a _PendingSend into the disposed delivery's map that dispose() had
-      // already cleared. Only _attempt is _disposed-guarded, so (c) NO transport frame is
-      // submitted and _notify is suppressed. This pins the exact observed boundary; it does NOT
-      // assert that the post-dispose persisted-status write is desirable.
+    test('disposal while append is pending: abandoned send lands on failed, never submits, no pending re-insert', () async {
+      // STEP 90 follow-up (defect) + STEP 92 (fix): dispose() happens while repository.append() is
+      // still awaiting. With the disposal/generation-aware _submitNew, the abandoned send is now
+      // recorded with the existing `failed` status (documented to cover abandoned submissions, and
+      // retry-eligible) instead of stranding a pendingTransport row; no _PendingSend is re-inserted
+      // into the disposed delivery, and no transport frame is submitted.
       final store = _GatedSaveStore()..gate = Completer<void>();
       final r = G2dMessageRepository(store: store);
       final t = _FakeTransport();
@@ -691,10 +715,76 @@ void main() {
       expect(persisted.map((m) => m.id), contains(stored.id)); // never lost
       expect(
         persisted.firstWhere((m) => m.id == stored.id).deliveryStatus,
-        G2dDeliveryStatus.pendingTransport, // (a) status written post-dispose
+        G2dDeliveryStatus.failed, // abandoned-before-submission -> failed (STEP 92 fix)
       );
-      expect(t.sent, isEmpty); // (c) no transport submission
-      expect(d.pendingCount, 1); // (b) _pending re-inserted after dispose cleared it
+      expect(t.sent, isEmpty); // no transport submission
+      expect(d.pendingCount, 0); // no _PendingSend re-inserted after dispose
+    });
+
+    test('dispose during the pendingTransport status write: abandoned send lands on failed', () async {
+      // STEP 92 second race window: dispose() happens while the pendingTransport write is in
+      // flight. The write completes, then _submitNew's post-write disposal check records `failed`
+      // (issued after the pendingTransport write, so the repository's serialized writes make
+      // `failed` the FINAL state — it cannot regress to pendingTransport). No transport frame and
+      // no _PendingSend record result.
+      final store = _GatedStatusStore()
+        ..gate = Completer<void>()
+        ..gateOn = G2dDeliveryStatus.pendingTransport;
+      final r = G2dMessageRepository(store: store);
+      final t = _FakeTransport();
+      final d = G2dMessageDelivery(repository: r, transport: t, conversationId: 'a')..start();
+      var disposed = false;
+      addTearDown(() async {
+        if (!disposed) d.dispose();
+        await t.shutDown();
+      });
+      final f = d.send('held status write'); // append persists (status none, not gated)
+      await _drain();
+      d.dispose(); // dispose while the pendingTransport write is in flight
+      disposed = true;
+      store.gate!.complete(); // pendingTransport write resolves AFTER disposal
+      final stored = await f; // send() resolves without throwing
+      await _drain();
+      final m = (await r.listFor('a')).firstWhere((x) => x.id == stored.id);
+      expect(m.deliveryStatus, G2dDeliveryStatus.failed); // final = failed, not pendingTransport
+      expect(t.sent, isEmpty); // no transport submission
+      expect(d.pendingCount, 0); // no _PendingSend inserted into the disposed delivery
+    });
+
+    test('a send abandoned by disposal is retry-eligible and a fresh delivery re-sends the same id/conversation', () async {
+      // STEP 92 recoverability: after a send is abandoned (failed) by disposal, a NEW delivery over
+      // the same repository can retry it, preserving the original message id and conversation.
+      final store = _GatedSaveStore()..gate = Completer<void>();
+      final r = G2dMessageRepository(store: store);
+      final t1 = _FakeTransport();
+      final d1 = G2dMessageDelivery(repository: r, transport: t1, conversationId: 'a')..start();
+      var disposed = false;
+      addTearDown(() async {
+        if (!disposed) d1.dispose();
+        await t1.shutDown();
+      });
+      final f = d1.send('abandoned');
+      await _drain();
+      d1.dispose();
+      disposed = true;
+      store.gate!.complete();
+      final stored = await f;
+      await _drain();
+      final m1 = (await r.listFor('a')).firstWhere((x) => x.id == stored.id);
+      expect(m1.deliveryStatus, G2dDeliveryStatus.failed); // abandoned -> retry-eligible failed
+      final t2 = _FakeTransport();
+      final d2 =
+          G2dMessageDelivery(repository: r, transport: t2, conversationId: 'a')..start();
+      addTearDown(() async {
+        d2.dispose();
+        await t2.shutDown();
+      });
+      await d2.retry(stored.id);
+      await _drain();
+      final envs = t2.decodedSent().where((e) => e.isMessage).toList();
+      expect(envs.length, 1);
+      expect(envs.single.messageId, stored.id); // same id
+      expect(envs.single.conversationId, 'a'); // same conversation
     });
   });
 

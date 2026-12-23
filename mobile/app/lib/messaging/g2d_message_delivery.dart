@@ -84,6 +84,12 @@ class G2dMessageDelivery extends ChangeNotifier {
   }
 
   Future<void> _submitNew(G2dMessage stored) async {
+    final int generation = _generation;
+    // Whether this delivery still owns the operation. A disposal (or a reset() generation bump)
+    // while an await is in flight means the outbound submission is abandoned before it can reach
+    // the transport.
+    bool alive() => !_disposed && generation == _generation;
+
     final Uint8List envelope;
     try {
       envelope = G2dMessageEnvelopeCodec.encodeMessage(
@@ -102,11 +108,28 @@ class G2dMessageDelivery extends ChangeNotifier {
       _notify();
       return;
     }
+    // Disposed while the persistence/encode above was in flight: the send is abandoned before it
+    // ever reaches the transport. Record the existing `failed` status (documented to cover
+    // abandoned submissions, and retry-eligible) rather than stranding a pendingTransport row.
+    if (!alive()) {
+      await _safeMark(stored.id, G2dDeliveryStatus.failed);
+      _notify();
+      return;
+    }
     await _safeMark(stored.id, G2dDeliveryStatus.pendingTransport);
+    // The pendingTransport write is asynchronous. If the delivery was disposed while it was in
+    // flight, classify the abandoned send as `failed` — issued AFTER the pendingTransport write, so
+    // the repository's serialized writes make `failed` the FINAL persisted state (it cannot regress
+    // to pendingTransport) — and do NOT insert a _PendingSend into the disposed delivery.
+    if (!alive()) {
+      await _safeMark(stored.id, G2dDeliveryStatus.failed);
+      _notify();
+      return;
+    }
     final _PendingSend record = _PendingSend(
       id: stored.id,
       envelope: envelope,
-      generation: _generation,
+      generation: generation,
     );
     _pending[stored.id] = record;
     _notify();
