@@ -662,6 +662,40 @@ void main() {
       expect(m.deliveryStatus, G2dDeliveryStatus.pendingTransport); // not advanced post-dispose
       expect(t.sent.length, 1); // no duplicate submission
     });
+
+    test('disposal while append is pending: continuation writes persisted status and re-inserts pending, but never submits', () async {
+      // STEP 90 FOLLOW-UP: dispose() happens while repository.append() is still awaiting. When
+      // append resolves, _submitNew runs with NO _disposed guard before _safeMark / _pending
+      // insertion, so it (a) persists a pendingTransport status to the (independent) repository
+      // and (b) re-inserts a _PendingSend into the disposed delivery's map that dispose() had
+      // already cleared. Only _attempt is _disposed-guarded, so (c) NO transport frame is
+      // submitted and _notify is suppressed. This pins the exact observed boundary; it does NOT
+      // assert that the post-dispose persisted-status write is desirable.
+      final store = _GatedSaveStore()..gate = Completer<void>();
+      final r = G2dMessageRepository(store: store);
+      final t = _FakeTransport();
+      final d = G2dMessageDelivery(repository: r, transport: t, conversationId: 'a')..start();
+      var disposed = false;
+      addTearDown(() async {
+        if (!disposed) d.dispose();
+        await t.shutDown();
+      });
+      final f = d.send('held append'); // append -> load + save (gated)
+      await _drain();
+      d.dispose(); // dispose while append is still pending
+      disposed = true;
+      store.gate!.complete(); // append resolves AFTER disposal
+      final stored = await f; // send() resolves without throwing
+      await _drain();
+      final persisted = await r.listFor('a');
+      expect(persisted.map((m) => m.id), contains(stored.id)); // never lost
+      expect(
+        persisted.firstWhere((m) => m.id == stored.id).deliveryStatus,
+        G2dDeliveryStatus.pendingTransport, // (a) status written post-dispose
+      );
+      expect(t.sent, isEmpty); // (c) no transport submission
+      expect(d.pendingCount, 1); // (b) _pending re-inserted after dispose cleared it
+    });
   });
 
   // -------------------------------------------------------------------------
