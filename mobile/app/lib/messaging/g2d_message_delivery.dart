@@ -166,6 +166,10 @@ class G2dMessageDelivery extends ChangeNotifier {
       _scheduleNext(record, 'not-ready');
       return;
     }
+    // Mark the record submitted with NO await between this assignment and the send invocation, so a
+    // concurrent dispose() can never mistake an already-handed transport operation for a
+    // never-submitted one. The assignment and transport.send(...) form one synchronous sequence.
+    record.submitted = true;
     final G2dSendResult result = await transport.send(record.envelope);
     if (_disposed || record.generation != _generation) return;
     switch (result) {
@@ -301,6 +305,16 @@ class G2dMessageDelivery extends ChangeNotifier {
     _disposed = true;
     for (final _PendingSend record in _pending.values) {
       record.timer?.cancel();
+      // A record never handed to transport.send() has no in-flight operation to preserve, so
+      // abandoning its scheduled retry is a truthful failure. Persist the existing `failed` status
+      // so the message becomes retry-eligible instead of stranded at pendingTransport. This write is
+      // enqueued AFTER the earlier pendingTransport write (which _submitNew awaits before inserting
+      // the record), and markDelivery is serialized, so `failed` is the final persisted state.
+      // Records already handed to the transport (submitted) keep their in-flight/accepted behavior
+      // untouched; this delivery is dead, so the write cannot clobber a later fresh-retry transition.
+      if (!record.submitted) {
+        unawaited(_safeMark(record.id, G2dDeliveryStatus.failed));
+      }
     }
     _pending.clear();
     unawaited(_inboundSub?.cancel());
@@ -323,4 +337,10 @@ class _PendingSend {
   final int generation;
   int attempts = 0;
   Timer? timer;
+
+  /// Whether this record has ever been handed to `transport.send()`. Set synchronously in
+  /// [_attempt] immediately before the send invocation. In-memory only: it is never persisted and
+  /// adds no wire/schema state. [dispose] uses it to tell a never-submitted scheduled retry (safe to
+  /// mark `failed`) apart from an already-handed transport operation (must keep in-flight behavior).
+  bool submitted = false;
 }

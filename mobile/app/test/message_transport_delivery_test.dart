@@ -786,6 +786,149 @@ void main() {
       expect(envs.single.messageId, stored.id); // same id
       expect(envs.single.conversationId, 'a'); // same conversation
     });
+
+    test('STEP 95: dispose abandons a scheduled not-ready retry -> failed, never submitted, no pending', () async {
+      // The STEP 94 strand: transport not ready -> _scheduleNext arms a retry timer -> persisted
+      // status pendingTransport. With the approved submitted flag, dispose() now classifies this
+      // never-submitted record as the existing `failed` status (retry-eligible) instead of leaving
+      // it permanently pendingTransport. No transport frame is submitted and no record survives.
+      final r = G2dMessageRepository(store: G2dInMemoryMessageStore());
+      final t = _FakeTransport()..ready = false;
+      final d = G2dMessageDelivery(
+        repository: r,
+        transport: t,
+        conversationId: 'a',
+        retryDelay: const Duration(seconds: 30), // retry stays armed (never fires during the test)
+      )..start();
+      var disposed = false;
+      addTearDown(() async {
+        if (!disposed) d.dispose();
+        await t.shutDown();
+      });
+      final stored = await d.send('not ready yet');
+      await _drain();
+      expect(
+        (await r.listFor('a')).firstWhere((m) => m.id == stored.id).deliveryStatus,
+        G2dDeliveryStatus.pendingTransport, // scheduled retry, persisted pending
+      );
+      expect(t.sent, isEmpty); // never handed to transport.send
+      expect(d.pendingCount, 1); // a retry timer + record are live
+
+      d.dispose(); // user closes the screen while the retry is scheduled
+      disposed = true;
+      await _drain();
+      final m = (await r.listFor('a')).firstWhere((x) => x.id == stored.id);
+      expect(m.deliveryStatus, G2dDeliveryStatus.failed); // strand resolved to failed
+      expect(t.sent, isEmpty); // still no transport submission
+      expect(d.pendingCount, 0); // record cleared
+    });
+
+    test('STEP 95: a scheduled-retry abandonment is retry-eligible with the same id/conversation', () async {
+      // Recovery: once the abandoned scheduled retry is failed, a fresh delivery can retry it,
+      // preserving the original message id and conversation id.
+      final r = G2dMessageRepository(store: G2dInMemoryMessageStore());
+      final t1 = _FakeTransport()..ready = false;
+      final d1 = G2dMessageDelivery(
+        repository: r,
+        transport: t1,
+        conversationId: 'a',
+        retryDelay: const Duration(seconds: 30),
+      )..start();
+      var disposed = false;
+      addTearDown(() async {
+        if (!disposed) d1.dispose();
+        await t1.shutDown();
+      });
+      final stored = await d1.send('scheduled then abandoned');
+      await _drain();
+      d1.dispose();
+      disposed = true;
+      await _drain();
+      expect(
+        (await r.listFor('a')).firstWhere((x) => x.id == stored.id).deliveryStatus,
+        G2dDeliveryStatus.failed, // abandoned scheduled retry
+      );
+      final t2 = _FakeTransport(); // ready
+      final d2 =
+          G2dMessageDelivery(repository: r, transport: t2, conversationId: 'a')..start();
+      addTearDown(() async {
+        d2.dispose();
+        await t2.shutDown();
+      });
+      await d2.retry(stored.id);
+      await _drain();
+      final envs = t2.decodedSent().where((e) => e.isMessage).toList();
+      expect(envs.length, 1);
+      expect(envs.single.messageId, stored.id); // same id preserved
+      expect(envs.single.conversationId, 'a'); // same conversation preserved
+    });
+
+    test('STEP 95: dispose does NOT overwrite an in-flight (already-submitted) transport operation', () async {
+      // The manager's semantic boundary: a record already handed to transport.send() must keep its
+      // existing in-flight behavior. With send() held open (submitted=true set before the call),
+      // dispose() must NOT mark it failed; it stays pendingTransport (the post-await guard in
+      // _attempt returns because the delivery is disposed, so it also does not advance to accepted).
+      final r = G2dMessageRepository(store: G2dInMemoryMessageStore());
+      final t = _GatedSendTransport(); // ready; send() records the frame and returns a held future
+      final d = G2dMessageDelivery(repository: r, transport: t, conversationId: 'a')..start();
+      var disposed = false;
+      addTearDown(() async {
+        if (!disposed) d.dispose();
+        await t.shutDown();
+      });
+      final f = d.send('in flight');
+      await _drain();
+      expect(t.sent.length, 1); // transport.send has been invoked (submitted)
+      expect(
+        (await r.listFor('a')).single.deliveryStatus,
+        G2dDeliveryStatus.pendingTransport, // awaiting the send result
+      );
+      d.dispose(); // dispose WHILE the transport submission is in flight
+      disposed = true;
+      t.completeNext(G2dSendResult.accepted); // the send resolves AFTER disposal
+      await f;
+      await _drain();
+      final m = (await r.listFor('a')).single;
+      expect(m.deliveryStatus, isNot(G2dDeliveryStatus.failed)); // never overwritten to failed
+      expect(m.deliveryStatus, G2dDeliveryStatus.pendingTransport); // in-flight behavior preserved
+      expect(d.pendingCount, 0);
+    });
+
+    test('STEP 95: dispose marks multiple scheduled not-ready records failed independently', () async {
+      // Several never-submitted records can be scheduled at once; each is an independent
+      // _PendingSend, so dispose() classifies each of them to failed on its own.
+      final r = G2dMessageRepository(store: G2dInMemoryMessageStore());
+      final t = _FakeTransport()..ready = false;
+      final d = G2dMessageDelivery(
+        repository: r,
+        transport: t,
+        conversationId: 'a',
+        retryDelay: const Duration(seconds: 30),
+      )..start();
+      var disposed = false;
+      addTearDown(() async {
+        if (!disposed) d.dispose();
+        await t.shutDown();
+      });
+      final s1 = await d.send('first not ready');
+      final s2 = await d.send('second not ready');
+      await _drain();
+      expect(d.pendingCount, 2); // two independent scheduled retries
+      d.dispose();
+      disposed = true;
+      await _drain();
+      final list = await r.listFor('a');
+      expect(
+        list.firstWhere((x) => x.id == s1.id).deliveryStatus,
+        G2dDeliveryStatus.failed,
+      );
+      expect(
+        list.firstWhere((x) => x.id == s2.id).deliveryStatus,
+        G2dDeliveryStatus.failed,
+      );
+      expect(t.sent, isEmpty); // neither was ever submitted
+      expect(d.pendingCount, 0);
+    });
   });
 
   // -------------------------------------------------------------------------
