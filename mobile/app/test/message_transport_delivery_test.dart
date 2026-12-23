@@ -66,6 +66,50 @@ class _FakeTransport implements G2dMessageTransport {
   }
 }
 
+/// A [G2dMessageTransport] whose send() returns a future held open by a [Completer],
+/// so a test can dispose the delivery while the transport submission is still in flight
+/// and then complete it — exercising the late-completion-after-disposal path.
+class _GatedSendTransport implements G2dMessageTransport {
+  _GatedSendTransport();
+
+  bool ready = true;
+  final List<Uint8List> sent = <Uint8List>[];
+  final List<Completer<G2dSendResult>> _gates = <Completer<G2dSendResult>>[];
+  final StreamController<Uint8List> _inbound =
+      StreamController<Uint8List>.broadcast();
+  final StreamController<bool> _link = StreamController<bool>.broadcast();
+
+  @override
+  bool get isReady => ready;
+
+  @override
+  Future<G2dSendResult> send(Uint8List envelope) {
+    sent.add(envelope);
+    final Completer<G2dSendResult> c = Completer<G2dSendResult>();
+    _gates.add(c);
+    return c.future;
+  }
+
+  /// Completes the oldest outstanding send with [result].
+  void completeNext([G2dSendResult result = G2dSendResult.accepted]) =>
+      _gates.removeAt(0).complete(result);
+
+  @override
+  Stream<Uint8List> get inboundEnvelopes => _inbound.stream;
+
+  @override
+  Stream<bool> get linkUp => _link.stream;
+
+  Future<void> shutDown() async {
+    for (final Completer<G2dSendResult> c in _gates) {
+      if (!c.isCompleted) c.complete(G2dSendResult.failed);
+    }
+    _gates.clear();
+    await _inbound.close();
+    await _link.close();
+  }
+}
+
 /// A [G2dMessageStore] that can be made to fail, to exercise persist-before-ack
 /// and storage-failure paths without a device.
 class _FlakyStore implements G2dMessageStore {
@@ -567,6 +611,56 @@ void main() {
       expect(msgs.length, greaterThanOrEqualTo(2)); // original + retry
       expect(msgs.every((e) => e.conversationId == 'a'), isTrue);
       expect(msgs.every((e) => e.messageId == stored.id), isTrue);
+    });
+
+    test('a disposed delivery submits no new outbound frame and never loses the message',
+        () async {
+      // STEP 90 lifecycle: once disposed, _attempt's _disposed guard must prevent any new
+      // transport submission. The message is still persisted locally (never silently dropped).
+      final r = G2dMessageRepository(store: G2dInMemoryMessageStore());
+      final t = _FakeTransport();
+      final d =
+          G2dMessageDelivery(repository: r, transport: t, conversationId: 'a')..start();
+      addTearDown(() async {
+        // The body disposes the delivery (that is the scenario under test); tear down only the
+        // transport here to avoid a double-dispose assertion.
+        await t.shutDown();
+      });
+      d.dispose();
+      final stored = await d.send('after disposal'); // must not throw
+      await _drain();
+      expect(t.sent, isEmpty); // disposed delivery cannot submit a new outbound frame
+      expect((await r.listFor('a')).any((m) => m.id == stored.id), isTrue); // persisted, not lost
+    });
+
+    test('dispose during an in-flight send: late completion does not advance status or leak',
+        () async {
+      // STEP 90 lifecycle: the transport future is held open, the delivery is disposed while
+      // the send is in flight, then the transport completes. The late completion must NOT mutate
+      // disposed-delivery state — status stays pendingTransport (never advanced to
+      // transportAccepted), no ack timer is started, and the frame is not double-submitted.
+      final r = G2dMessageRepository(store: G2dInMemoryMessageStore());
+      final t = _GatedSendTransport();
+      final d = G2dMessageDelivery(
+        repository: r,
+        transport: t,
+        conversationId: 'a',
+        ackTimeout: const Duration(seconds: 10),
+      )..start();
+      addTearDown(() async {
+        // The body disposes the delivery mid-flight; tear down only the transport here.
+        await t.shutDown();
+      });
+      final future = d.send('in flight');
+      await _drain();
+      expect(t.sent.length, 1); // frame handed to the transport, send future still pending
+      d.dispose(); // dispose while the transport submission is in flight
+      t.completeNext(); // transport completes AFTER disposal
+      final stored = await future; // send() resolves without throwing
+      await _drain();
+      final m = (await r.listFor('a')).firstWhere((x) => x.id == stored.id);
+      expect(m.deliveryStatus, G2dDeliveryStatus.pendingTransport); // not advanced post-dispose
+      expect(t.sent.length, 1); // no duplicate submission
     });
   });
 
