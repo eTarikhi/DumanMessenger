@@ -1886,6 +1886,115 @@ void main() {
     disposed = true;
   });
 
+  // --- STEP 104: direction accessibility + end-to-end reopen stranded retry ----
+
+  testWidgets('message direction is exposed to accessibility as Received/Sent',
+      (WidgetTester tester) async {
+    // Assert the labels are present in the SEMANTICS TREE (not just source strings), via the
+    // existing message-direction-<id> identifier.
+    final repository = repo(<G2dMessage>[
+      message('in1', 'a', 'from a peer', 1000, incoming: true),
+      message('out1', 'a', 'from me', 1001, incoming: false),
+    ]);
+    final handle = tester.ensureSemantics();
+    await pumpDetailWithDelivery(
+      tester,
+      repository: repository,
+      transport: _ControlledTransport(
+          ready: true, result: G2dSendResult.accepted),
+    );
+    expect(
+      tester.getSemantics(find.byKey(const Key('message-direction-in1'))).label,
+      contains('Received message'),
+    );
+    expect(
+      tester.getSemantics(find.byKey(const Key('message-direction-out1'))).label,
+      contains('Sent message'),
+    );
+    handle.dispose();
+  });
+
+  testWidgets('a stranded message survives close+reopen and Retry reuses id+conversation with no duplicate',
+      (WidgetTester tester) async {
+    // Exercises the practical recovery journey through real navigation: open -> see Retry ->
+    // back to the list -> reopen -> still present + Retry -> tap -> same id/conversation, 1 row.
+    final convRepo = G2dConversationRepository(
+      store: G2dInMemoryConversationStore(
+        initial: <G2dConversation>[conversation('a', 'Alpha')],
+      ),
+    );
+    final msgRepo = repo(<G2dMessage>[
+      message('m1', 'a', 'queued', 1000,
+          delivery: G2dDeliveryStatus.pendingTransport),
+    ]);
+    final transport = _ControlledTransport(
+        ready: true, result: G2dSendResult.accepted);
+    G2dMessageDelivery? currentDelivery; // the delivery of the currently-open detail screen
+    await tester.pumpWidget(
+      MaterialApp(
+        initialRoute: AppRoutes.conversations,
+        routes: <String, WidgetBuilder>{
+          AppRoutes.conversations: (_) => ConversationListScreen(
+                repository: convRepo,
+                messageRepository: msgRepo,
+              ),
+          AppRoutes.conversationDetail: (BuildContext context) {
+            final String id =
+                ModalRoute.of(context)!.settings.arguments! as String;
+            // A fresh delivery per open (models the per-screen scope with an empty _pending).
+            final delivery = G2dMessageDelivery(
+              repository: msgRepo,
+              transport: transport,
+              conversationId: id,
+              ackTimeout: const Duration(seconds: 30),
+            );
+            currentDelivery = delivery;
+            return ConversationDetailScreen(
+              conversationId: id,
+              conversationRepository: convRepo,
+              messageRepository: msgRepo,
+              delivery: delivery,
+            );
+          },
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Open Alpha: the stranded pendingTransport message exposes Retry.
+    await tester.tap(find.text('Alpha'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('message-retry-m1')), findsOneWidget);
+
+    // Close back to the list, then reopen the same conversation.
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Alpha'));
+    await tester.pumpAndSettle();
+
+    // The persisted message is still present and still retryable after reopen.
+    expect(find.byKey(const Key('message-m1')), findsOneWidget);
+    expect(find.byKey(const Key('message-retry-m1')), findsOneWidget);
+
+    // Tap Retry on the reopened screen: reuses the same id/conversation, creates no duplicate.
+    await tester.tap(find.byKey(const Key('message-retry-m1')));
+    await tester.pumpAndSettle();
+    expect(transport.sendCalls, greaterThanOrEqualTo(1));
+    final frames = transport.sent
+        .map(G2dMessageEnvelopeCodec.decode)
+        .where((e) => !e.isAck)
+        .toList();
+    expect(
+      frames.any((e) => e.messageId == 'm1' && e.conversationId == 'a'),
+      isTrue, // same id + same conversation on the re-sent envelope
+    );
+    final after = await msgRepo.listFor('a');
+    expect(after.length, 1); // no second stored row
+    expect(after.single.id, 'm1');
+    expect(tester.takeException(), isNull);
+    currentDelivery?.dispose();
+  });
+
   testWidgets('detail screen opens scrolled to the newest message',
       (WidgetTester tester) async {
     final msgs = <G2dMessage>[
